@@ -1,0 +1,373 @@
+name: 👑 Crypto Deploy
+
+# Edge deploy, mirroring freddy's pipeline: dns-update -> deploy -> summary.
+# - Deploys over Tailscale (runner joins as an ephemeral tag:ci node).
+# - SSL: wildcard Let's Encrypt cert via Cloudflare DNS-01, generated on the
+#   runner, shipped into the external `ssl-certs` Docker volume.
+# - DNS: apex + wildcard A records -> crypto's TAILSCALE IP (same model as
+#   freddy today: only devices on the tailnet can reach anything; the public
+#   Linode IP serves nothing). Cutover away from freddy ONLY runs when
+#   explicitly requested (workflow_dispatch + update_dns). See docs/CUTOVER.md.
+
+on:
+    push:
+        branches: [main]
+        paths-ignore:
+            - "**.md"
+            - "docs/**"
+            - ".gitignore"
+            # Editing the daily updater is no reason to rebuild and restart the edge.
+            - ".github/workflows/daily-update.yml"
+    workflow_dispatch:
+        inputs:
+            skip_deploy:
+                description: Skip the deploy job
+                type: boolean
+                default: false
+            update_dns:
+                description: "Point 7gram.xyz DNS at crypto (CUTOVER — moves traffic off freddy)"
+                type: boolean
+                default: false
+            force_ssl_regen:
+                description: Force SSL certificate regeneration
+                type: boolean
+                default: false
+            use_staging_certs:
+                description: Use Let's Encrypt staging environment
+                type: boolean
+                default: false
+    schedule:
+        # Weekly — keeps the wildcard cert renewed (<30 days triggers regen)
+        - cron: "0 3 * * 0"
+
+permissions:
+    contents: read
+
+# A newer push used to CANCEL a deploy already running on the host, which can
+# leave it halfway through stopping and starting containers. On 2026-09-25 a
+# burst of merges cancelled crypto's deploy after 85 seconds on the box.
+# Deploys now queue behind the running one instead; GitHub keeps only the
+# newest pending run, so a burst still ends with the latest commit deployed.
+# Pull-request runs only test, so a new push may still cancel the old one.
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+    SERVER_NAME: crypto
+    PROJECT_PATH: crypto
+    DOMAIN: 7gram.xyz
+
+jobs:
+    # ==========================================================================
+    # DNS — deliberate cutover only (unlike freddy, never runs on plain push)
+    # ==========================================================================
+    dns-update:
+        name: 🌐 DNS Cutover
+        runs-on: ubuntu-latest
+        if: github.event_name == 'workflow_dispatch' && inputs.update_dns
+        steps:
+            - name: 🔌 Connect to Tailscale
+              id: tailscale
+              uses: nuniesmith/actions/.github/actions/tailscale-connect@main
+              with:
+                  oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+                  oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+
+            - name: 🎯 Resolve crypto's tailnet IP
+              id: target
+              env:
+                  OVERRIDE: ${{ secrets.PRINCESS_TAILSCALE_IP }}
+              run: |
+                  IP=""
+                  case "$OVERRIDE" in
+                    100.*) IP="$OVERRIDE" ;;
+                  esac
+                  if [ -z "$IP" ]; then
+                    IP=$(tailscale ip -4 crypto 2>/dev/null | head -1) || true
+                  fi
+                  if [ -z "$IP" ]; then
+                    IP=$(tailscale status --json 2>/dev/null \
+                      | jq -r '.Peer[]? | select(.HostName == "crypto") | .TailscaleIPs[]?' \
+                      | grep '^100\.' | head -1) || true
+                  fi
+                  if [ -z "$IP" ]; then
+                    echo "::error::crypto is not on the tailnet — provision it before cutting DNS over"
+                    exit 1
+                  fi
+                  echo "ip=$IP" >> "$GITHUB_OUTPUT"
+                  echo "::notice::DNS will point at $IP"
+
+            - name: 🌐 Update DNS records (apex + wildcard → crypto tailnet IP)
+              id: dns-crypto
+              uses: nuniesmith/actions/.github/actions/cloudflare-dns-update@main
+              with:
+                  api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+                  zone-id: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+                  record-name: ${{ env.DOMAIN }}
+                  # TAILNET-ONLY (freddy's exact model): records point at the
+                  # 100.x Tailscale IP, so only devices logged into the tailnet
+                  # can reach any service. proxied MUST stay false — Cloudflare
+                  # cannot reach CGNAT addresses.
+                  record-content: ${{ steps.target.outputs.ip }}
+                  record-type: A
+                  ttl: "1"
+                  proxied: "false"
+                  additional-records: |
+                      [
+                        {"name": "*.7gram.xyz", "content": "${{ steps.target.outputs.ip }}"}
+                      ]
+
+    # ==========================================================================
+    # DEPLOY
+    # ==========================================================================
+    deploy:
+        name: 🚀 Deploy to Crypto
+        runs-on: ubuntu-latest
+        needs: [dns-update]
+        # needs is satisfied also when dns-update is skipped
+        if: |
+            always() &&
+            (needs.dns-update.result == 'success' || needs.dns-update.result == 'skipped') &&
+            github.event_name != 'pull_request' &&
+            (github.event_name != 'workflow_dispatch' || !inputs.skip_deploy)
+        steps:
+            - name: 📥 Checkout
+              uses: actions/checkout@v4
+
+            - name: 🔌 Connect to Tailscale
+              id: tailscale
+              uses: nuniesmith/actions/.github/actions/tailscale-connect@main
+              with:
+                  oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+                  oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+
+            - name: 🎯 Locate crypto on the tailnet
+              id: target
+              env:
+                  OVERRIDE: ${{ secrets.PRINCESS_TAILSCALE_IP }}
+                  SSH_KEY: ${{ secrets.SSH_KEY }}
+              run: |
+                  if [ "${{ steps.tailscale.outputs.connected }}" != "true" ]; then
+                    echo "::error::Runner failed to join the tailnet — check TAILSCALE_OAUTH_CLIENT_ID/SECRET (needs auth_keys scope, tag:ci)"
+                    exit 1
+                  fi
+
+                  # Optional override; anything that isn't a 100.x address
+                  # (e.g. a placeholder) is ignored and we discover instead.
+                  IP=""
+                  case "$OVERRIDE" in
+                    100.*) IP="$OVERRIDE"; echo "using PRINCESS_TAILSCALE_IP override: $IP" ;;
+                  esac
+
+                  if [ -z "$IP" ]; then
+                    IP=$(tailscale ip -4 crypto 2>/dev/null | head -1) || true
+                  fi
+                  if [ -z "$IP" ]; then
+                    IP=$(tailscale status --json 2>/dev/null \
+                      | jq -r '.Peer[]? | select(.HostName == "crypto") | .TailscaleIPs[]?' \
+                      | grep '^100\.' | head -1) || true
+                  fi
+                  if [ -z "$IP" ]; then
+                    echo "::error::crypto is not on the tailnet. Run the '👑 Provision Crypto (Linode)' workflow first — it creates the server and joins it automatically."
+                    exit 1
+                  fi
+
+                  # SSH_KEY must be the actions user's key generated on the
+                  # server during provisioning.
+                  umask 077
+                  echo "$SSH_KEY" > /tmp/ssh_key_check
+                  if ! ssh-keygen -y -f /tmp/ssh_key_check >/dev/null 2>&1; then
+                    rm -f /tmp/ssh_key_check
+                    echo "::error::SSH_KEY secret is not a valid private key. After provisioning: ssh root@<public-ip> 'cat /home/actions/.ssh/id_ed25519' | gh secret set SSH_KEY -R ${{ github.repository }}"
+                    exit 1
+                  fi
+                  rm -f /tmp/ssh_key_check
+
+                  PORT="${{ secrets.SSH_PORT || '22' }}"
+                  for i in $(seq 1 12); do
+                    nc -z -w5 "$IP" "$PORT" 2>/dev/null && break
+                    echo "waiting for $IP:$PORT... (attempt $i)"
+                    sleep 5
+                  done
+                  if ! nc -z -w5 "$IP" "$PORT" 2>/dev/null; then
+                    echo "::error::Cannot reach $IP:$PORT over the tailnet — is the server up, and does the ACL allow tag:ci -> crypto:22?"
+                    exit 1
+                  fi
+                  echo "ip=$IP" >> "$GITHUB_OUTPUT"
+                  echo "::notice::deploy target: $IP"
+
+            - name: 🔍 Check SSL certificate status
+              id: check-certs
+              if: steps.tailscale.outputs.connected == 'true'
+              env:
+                  SSH_KEY: ${{ secrets.SSH_KEY }}
+              run: |
+                  umask 077
+                  mkdir -p ~/.ssh
+                  echo "$SSH_KEY" > ~/.ssh/id_rsa
+
+                  # needs_renewal=true when: cert missing, <30 days left, or the
+                  # issuer is not Let's Encrypt (e.g. a self-signed cert ever
+                  # landed in the volume — never let that state persist).
+                  NEEDS_RENEWAL=$(ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_rsa \
+                    -p ${{ secrets.SSH_PORT || '22' }} \
+                    ${{ secrets.SSH_USER || 'actions' }}@${{ steps.target.outputs.ip }} \
+                    "docker volume inspect ssl-certs >/dev/null 2>&1 && \
+                     docker run --rm -v ssl-certs:/certs alpine sh -c \
+                       'apk add --no-cache openssl >/dev/null 2>&1 && \
+                        openssl x509 -checkend 2592000 -noout -in /certs/live/${{ env.DOMAIN }}/fullchain.pem && \
+                        openssl x509 -issuer -noout -in /certs/live/${{ env.DOMAIN }}/fullchain.pem | grep -qi encrypt' \
+                       >/dev/null 2>&1 && echo false || echo true") || NEEDS_RENEWAL=true
+
+                  rm -f ~/.ssh/id_rsa
+                  echo "needs_renewal=$NEEDS_RENEWAL" >> "$GITHUB_OUTPUT"
+                  echo "::notice::SSL needs renewal: $NEEDS_RENEWAL (missing cert or <30 days left)"
+
+            - name: 🔐 Generate SSL Certificates (Let's Encrypt + Cloudflare DNS)
+              id: certbot
+              # continue-on-error + no self-signed fallback: if LE fails, the
+              # volume stays as-is, nginx serves its baked-in fallback cert, and
+              # the next run retries. (A self-signed cert shipped into the
+              # volume would otherwise pass the expiry check for ~11 months.)
+              continue-on-error: true
+              if: steps.tailscale.outputs.connected == 'true' && (steps.check-certs.outputs.needs_renewal == 'true' || inputs.force_ssl_regen == true)
+              uses: nuniesmith/actions/.github/actions/ssl-certbot-cloudflare@main
+              with:
+                  domain: ${{ env.DOMAIN }}
+                  # Wildcards cover all service subdomains (same set as freddy)
+                  additional-domains: "*.7gram.xyz,*.sullivan.7gram.xyz"
+                  cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+                  email: ${{ secrets.SSL_EMAIL }}
+                  propagation-seconds: 60
+                  staging: ${{ inputs.use_staging_certs || false }}
+                  fallback-to-self-signed: false
+                  deploy-to-server: false
+
+            - name: 📦 Deploy SSL certificates to ssl-certs volume
+              if: steps.certbot.outcome == 'success' && steps.tailscale.outputs.connected == 'true'
+              env:
+                  SSH_KEY: ${{ secrets.SSH_KEY }}
+              run: |
+                  umask 077
+                  mkdir -p ~/.ssh
+                  echo "$SSH_KEY" > ~/.ssh/id_rsa
+
+                  scp -o StrictHostKeyChecking=no -i ~/.ssh/id_rsa -P ${{ secrets.SSH_PORT || '22' }} \
+                    /tmp/ssl-certs.tar.gz \
+                    ${{ secrets.SSH_USER || 'actions' }}@${{ steps.target.outputs.ip }}:/tmp/ssl-certs.tar.gz
+
+                  ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_rsa -p ${{ secrets.SSH_PORT || '22' }} \
+                    ${{ secrets.SSH_USER || 'actions' }}@${{ steps.target.outputs.ip }} << 'ENDSSH'
+                  docker volume inspect ssl-certs >/dev/null 2>&1 || docker volume create ssl-certs
+                  docker run --rm -v ssl-certs:/certs -v /tmp:/tmp busybox \
+                    sh -c "cd /certs && tar -xzf /tmp/ssl-certs.tar.gz && ls -la /certs/live/ && echo 'Certificates deployed successfully'"
+                  rm -f /tmp/ssl-certs.tar.gz
+                  ENDSSH
+
+                  rm -f ~/.ssh/id_rsa
+
+            - name: 🚀 Deploy via SSH
+              id: deploy
+              if: steps.tailscale.outputs.connected == 'true'
+              uses: nuniesmith/actions/.github/actions/ssh-deploy@main
+              with:
+                  host: ${{ steps.target.outputs.ip }}
+                  port: ${{ secrets.SSH_PORT || '22' }}
+                  username: ${{ secrets.SSH_USER || 'actions' }}
+                  ssh-key: ${{ secrets.SSH_KEY }}
+                  project-path: ${{ env.PROJECT_PATH }}
+                  git-pull: false
+                  git-branch: ${{ github.ref_name }}
+                  docker-prune: false
+                  pre-deploy-command: |
+                      # Clone or update the repo at $HOME/crypto
+                      if [ -d "$HOME/${{ env.PROJECT_PATH }}/.git" ]; then
+                          cd $HOME/${{ env.PROJECT_PATH }}
+                          git fetch origin
+                          git checkout ${{ github.ref_name }}
+                          git pull origin ${{ github.ref_name }} || git reset --hard origin/${{ github.ref_name }}
+                      else
+                          git clone https://github.com/${{ github.repository }}.git $HOME/${{ env.PROJECT_PATH }}
+                          cd $HOME/${{ env.PROJECT_PATH }}
+                      fi
+
+                      # .env is generated on the server, never copied from the runner
+                      chmod +x ./run.sh 2>/dev/null || true
+                      ./run.sh setup-env
+
+                      # Override backend tailnet IPs from repo secrets when present
+                      if [ -n "${{ secrets.FREDDY_TAILSCALE_IP }}" ]; then
+                          sed -i "s|^FREDDY_TAILSCALE_IP=.*|FREDDY_TAILSCALE_IP=${{ secrets.FREDDY_TAILSCALE_IP }}|" .env
+                      fi
+                      if [ -n "${{ secrets.SULLIVAN_TAILSCALE_IP }}" ]; then
+                          sed -i "s|^SULLIVAN_TAILSCALE_IP=.*|SULLIVAN_TAILSCALE_IP=${{ secrets.SULLIVAN_TAILSCALE_IP }}|" .env
+                      fi
+                      chmod 600 .env
+                  deploy-command: |
+                      cd $HOME/${{ env.PROJECT_PATH }}
+                      if ! docker volume inspect ssl-certs >/dev/null 2>&1; then
+                          docker volume create ssl-certs
+                      fi
+                      # Build BEFORE down — keeps the edge-dark window to
+                      # seconds instead of the whole image build
+                      docker compose build nginx
+                      docker compose down --remove-orphans 2>/dev/null || true
+                      docker compose up -d --pull always --force-recreate --remove-orphans
+                      echo "✅ Deployment complete"
+                  post-deploy-command: |
+                      cd $HOME/${{ env.PROJECT_PATH }}
+                      docker compose ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null || docker ps --format "table {{.Names}}\t{{.Status}}"
+
+            - name: 🏥 Run Health Checks
+              id: health-checks
+              if: always() && steps.deploy.outcome == 'success'
+              uses: nuniesmith/actions/.github/actions/health-check@main
+              with:
+                  # Note: health-check action expects SPACE-separated container names
+                  containers: nginx
+                  ssh-host: ${{ steps.target.outputs.ip }}
+                  ssh-port: ${{ secrets.SSH_PORT || '22' }}
+                  ssh-user: ${{ secrets.SSH_USER || 'actions' }}
+                  ssh-key: ${{ secrets.SSH_KEY }}
+                  initial-delay: 15
+                  retry-count: 3
+                  retry-delay: 10
+                  fail-on-unhealthy: false
+
+            - name: 📣 Notify deployment
+              if: always()
+              uses: nuniesmith/actions/.github/actions/discord-notify@main
+              continue-on-error: true
+              with:
+                  webhook-url: ${{ secrets.DISCORD_WEBHOOK_ACTIONS }}
+                  title: "👑 Crypto Deployment"
+                  description: "Edge server (nginx + Tailscale proxy) deployment"
+                  status: ${{ steps.deploy.outcome == 'success' && 'success' || 'failure' }}
+                  include-repo-info: true
+                  fields: |
+                      [
+                        {"name": "Server", "value": "Crypto", "inline": true},
+                        {"name": "Branch", "value": "${{ github.ref_name }}", "inline": true},
+                        {"name": "Health", "value": "${{ steps.health-checks.outputs.healthy == 'true' && '✅ Healthy' || '⚠️ Check Required' }}", "inline": true}
+                      ]
+
+    # ==========================================================================
+    # SUMMARY
+    # ==========================================================================
+    summary:
+        name: 📋 Summary
+        runs-on: ubuntu-latest
+        needs: [dns-update, deploy]
+        if: always()
+        steps:
+            - name: 📋 Write summary
+              run: |
+                  {
+                    echo "## 👑 Crypto Pipeline"
+                    echo ""
+                    echo "| Job | Result |"
+                    echo "|---|---|"
+                    echo "| DNS cutover | ${{ needs.dns-update.result }} |"
+                    echo "| Deploy | ${{ needs.deploy.result }} |"
+                  } >> "$GITHUB_STEP_SUMMARY"

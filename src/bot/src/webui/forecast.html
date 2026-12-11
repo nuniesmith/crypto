@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crypto Forecast</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<style>
+  .fc { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; }
+  .controls { position: sticky; top: 16px; }
+  @media (max-width: 760px) { .fc { grid-template-columns: 1fr; } .controls { position: static; } }
+  .h2row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  .h2row h2 { margin: 0; }
+  .hero { font-size: 34px; font-weight: 800; font-variant-numeric: tabular-nums; margin: 2px 0 0; }
+  .sum { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 14px; }
+  .sum > div { background: var(--card2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .sum .v { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .sum .l { font-size: 12px; color: var(--mut); text-transform: uppercase; letter-spacing: .5px; }
+  @media (max-width: 520px) { .sum { grid-template-columns: 1fr; } }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--mut); }
+  .legend i, .mixlbl i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  #chart { display: block; width: 100%; height: auto; }
+  tr.sel td { background: var(--card2); font-weight: 700; }
+  .mix { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: var(--line); margin: 6px 0 10px; }
+  .mix span { display: block; height: 100%; }
+  .mixlbl { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; }
+  .fine { text-align: center; max-width: 760px; margin: 8px auto 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1><img src="/favicon.svg" alt="">Crypto Bot</h1>
+    <span class="status"><span class="dot" id="dot"></span><span id="stext">…</span></span>
+  </div>
+  <nav>
+    <a href="/">Dashboard</a>
+    <a href="/forecast" class="on">Forecast calculator</a>
+  </nav>
+
+  <div class="fc">
+    <div class="card controls">
+      <h2>Assumptions</h2>
+      <div class="field">
+        <label for="start">Current value (USD)</label>
+        <input id="start" type="number" min="0" step="1" inputmode="decimal" placeholder="loading…">
+        <div class="note" id="start-note">Reading the account value…</div>
+        <button class="linkish" id="use-account" type="button" hidden></button>
+      </div>
+      <div class="field">
+        <label for="weekly">Added every week (USD)</label>
+        <input id="weekly" type="number" min="0" step="5" inputmode="decimal" value="50">
+      </div>
+      <div class="field">
+        <label for="rate">Annual growth (%), not guaranteed</label>
+        <input id="rate" type="number" min="-90" max="200" step="0.5" inputmode="decimal" value="15">
+        <input id="rate-range" type="range" min="-20" max="60" step="1" value="15" aria-label="Annual growth">
+        <div class="seg" style="margin-top:10px">
+          <button type="button" class="preset" data-rate="5">5%</button>
+          <button type="button" class="preset" data-rate="10">10%</button>
+          <button type="button" class="preset" data-rate="15">15%</button>
+          <button type="button" class="preset" data-rate="20">20%</button>
+          <button type="button" class="preset" data-rate="25">25%</button>
+        </div>
+      </div>
+      <button class="linkish" id="reset" type="button">Reset assumptions</button>
+    </div>
+
+    <div>
+      <div class="card">
+        <div class="h2row">
+          <h2 id="hero-label">In 10 years</h2>
+          <div class="seg" aria-label="Horizon">
+            <button type="button" class="yr" data-years="10">10y</button>
+            <button type="button" class="yr" data-years="15">15y</button>
+            <button type="button" class="yr" data-years="20">20y</button>
+            <button type="button" class="yr" data-years="25">25y</button>
+            <button type="button" class="yr" data-years="30">30y</button>
+          </div>
+        </div>
+        <div class="hero" id="hero-value">$–</div>
+        <div class="sum">
+          <div><div class="v" id="sum-start">$–</div><div class="l">Starting value</div></div>
+          <div><div class="v" id="sum-added">$–</div><div class="l">Weekly additions</div></div>
+          <div><div class="v" id="sum-growth">$–</div><div class="l">Growth</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="h2row">
+          <h2>Value by year</h2>
+          <div class="legend"><span><i style="background:var(--acc)"></i>Put in</span><span><i style="background:var(--grn)"></i>Growth</span></div>
+        </div>
+        <svg id="chart" role="img" aria-label="Projected value at the end of each year"></svg>
+      </div>
+
+      <div class="card">
+        <h2>Milestones</h2>
+        <table>
+          <thead><tr><th>Horizon</th><th class="n">Projected value</th><th class="n">Put in</th><th class="n">Growth</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Strategy mix</h2>
+        <div class="mix" id="mix"></div>
+        <div class="mixlbl" id="mixlbl"></div>
+        <p class="note" id="mixnote"></p>
+      </div>
+    </div>
+  </div>
+  <p class="note fine">A planning model, not a prediction or financial advice. It assumes a constant annual
+  return, weekly compounding and additions at the end of each week, and leaves out taxes, trading fees,
+  slippage, withdrawals and changes in allocation.</p>
+</div>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var start = $("start"), weekly = $("weekly"), rate = $("rate"), range = $("rate-range");
+  var money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+  var compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+  var WEEKS = 52;
+  var MILESTONES = [["6 months", 0.5], ["1 year", 1], ["2 years", 2], ["3 years", 3], ["5 years", 5],
+    ["10 years", 10], ["15 years", 15], ["20 years", 20], ["25 years", 25], ["30 years", 30]];
+  var DEFAULTS = { weekly: 50, rate: 15, years: 10 };
+  var COLORS = { XBT: "#f7931a", ETH: "#627eea", SOL: "#14b8a6", LINK: "#2a5ada", XRP: "#23a3dd", INJ: "#8b5cf6" };
+  // The bull-market targets, shown until the bot's own answer arrives.
+  var POLICY = { pairs: [["XBTUSD", 44], ["ETHUSD", 22], ["SOLUSD", 12], ["LINKUSD", 5], ["XRPUSD", 5], ["INJUSD", 5]]
+    .map(function (p) { return { pair: p[0], target_pct: p[1] }; }), cash_target_pct: 7 };
+  var years = DEFAULTS.years, account = null, edited = false, reached = false;
+
+  // A remembered horizon, weekly amount and rate: per-browser, optional.
+  function load() {
+    try {
+      var saved = JSON.parse(localStorage.getItem("forecast") || "{}");
+      if (saved.weekly != null) weekly.value = saved.weekly;
+      if (saved.rate != null) rate.value = saved.rate;
+      if ([10, 15, 20, 25, 30].indexOf(saved.years) >= 0) years = saved.years;
+    } catch (e) { /* storage blocked: defaults */ }
+  }
+  function save() {
+    try { localStorage.setItem("forecast", JSON.stringify({ weekly: weekly.value, rate: rate.value, years: years })); }
+    catch (e) { /* storage blocked */ }
+  }
+
+  function num(input, fallback) { var n = parseFloat(input.value); return isFinite(n) ? n : fallback; }
+
+  // Weekly compounding at the rate equivalent to `annualPercent` a year, with
+  // `perWeek` added at the end of every week.
+  function futureValue(principal, perWeek, annualPercent, weeks) {
+    var r = Math.pow(1 + annualPercent / 100, 1 / WEEKS) - 1;
+    var grown = principal * Math.pow(1 + r, weeks);
+    var added = r === 0 ? perWeek * weeks : perWeek * (Math.pow(1 + r, weeks) - 1) / r;
+    return grown + added;
+  }
+  function at(yrs, p, w, a) {
+    var weeks = Math.round(yrs * WEEKS), total = futureValue(p, w, a, weeks), put = p + w * weeks;
+    return { year: yrs, total: total, put: put, growth: total - put };
+  }
+  function signed(n) { return (n < 0 ? "−" : "+") + money.format(Math.abs(n)); }
+
+  function svg(name, attrs, text) {
+    var el = document.createElementNS("http://www.w3.org/2000/svg", name);
+    Object.keys(attrs || {}).forEach(function (k) { el.setAttribute(k, attrs[k]); });
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+  function drawChart(points) {
+    var chart = $("chart");
+    while (chart.firstChild) chart.removeChild(chart.firstChild);
+    // Drawn at the width it is shown at, so the labels stay readable on a phone.
+    var W = Math.max(280, Math.round(chart.getBoundingClientRect().width) || 640), H = Math.max(200, Math.round(W * 0.38));
+    var m = { t: 10, r: 6, b: 24, l: 54 }, pw = W - m.l - m.r, ph = H - m.t - m.b;
+    var max = Math.max.apply(null, points.map(function (d) { return d.total; }).concat([1]));
+    var step = Math.pow(10, Math.floor(Math.log10(max))), top = Math.ceil(max / step) * step;
+    chart.setAttribute("viewBox", "0 0 " + W + " " + H);
+    for (var i = 0; i <= 4; i++) {
+      var y = m.t + ph - ph * i / 4;
+      chart.appendChild(svg("line", { x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: "var(--line)" }));
+      chart.appendChild(svg("text", { x: m.l - 8, y: y + 4, "text-anchor": "end", fill: "var(--mut)", "font-size": "11" },
+        "$" + compact.format(top * i / 4)));
+    }
+    var slot = pw / points.length, bw = Math.max(3, Math.min(30, slot * 0.7)), base = m.t + ph;
+    points.forEach(function (d, idx) {
+      var x = m.l + slot * idx + (slot - bw) / 2;
+      var putH = Math.min(d.put, d.total) / top * ph, growH = Math.max(0, d.growth) / top * ph;
+      var g = svg("g");
+      g.appendChild(svg("title", {}, "Year " + d.year + ": " + money.format(d.total) + " (put in " +
+        money.format(d.put) + ", growth " + signed(d.growth) + ")"));
+      g.appendChild(svg("rect", { x: x, y: base - putH, width: bw, height: putH, fill: "var(--acc)" }));
+      if (growH > 0) g.appendChild(svg("rect", { x: x, y: base - putH - growH, width: bw, height: growH, fill: "var(--grn)" }));
+      chart.appendChild(g);
+      if (d.year === 1 || d.year % 5 === 0) {
+        chart.appendChild(svg("text", { x: x + bw / 2, y: H - 6, "text-anchor": "middle", fill: "var(--mut)", "font-size": "11" },
+          d.year + "y"));
+      }
+    });
+  }
+
+  function mark(selector, on) {
+    Array.prototype.forEach.call(document.querySelectorAll(selector), function (b) { b.classList.toggle("on", on(b)); });
+  }
+  function render() {
+    var p = Math.max(0, num(start, 0)), w = Math.max(0, num(weekly, 0));
+    var a = Math.max(-90, Math.min(200, num(rate, 0)));
+    if (a >= -20 && a <= 60) range.value = a;
+    mark(".preset", function (b) { return parseFloat(b.dataset.rate) === a; });
+    mark(".yr", function (b) { return parseInt(b.dataset.years, 10) === years; });
+    var hero = at(years, p, w, a);
+    $("hero-label").textContent = "In " + years + " years";
+    $("hero-value").textContent = money.format(hero.total);
+    $("sum-start").textContent = money.format(p);
+    $("sum-added").textContent = money.format(hero.put - p);
+    $("sum-growth").textContent = signed(hero.growth);
+    var rows = $("rows");
+    rows.innerHTML = "";
+    MILESTONES.forEach(function (ms) {
+      var d = at(ms[1], p, w, a), tr = document.createElement("tr");
+      if (ms[1] === years) tr.className = "sel";
+      tr.innerHTML = "<td>" + ms[0] + "</td><td class=\"n\">" + money.format(d.total) + "</td><td class=\"n\">" +
+        money.format(d.put) + "</td><td class=\"n " + (d.growth < 0 ? "neg" : "pos") + "\">" + signed(d.growth) + "</td>";
+      rows.appendChild(tr);
+    });
+    var points = [];
+    for (var y = 1; y <= years; y++) points.push(at(y, p, w, a));
+    drawChart(points);
+    save();
+  }
+
+  function drawMix(s) {
+    var parts = s.pairs.filter(function (p) { return p.target_pct > 0; }).map(function (p) {
+      var code = p.pair.replace("USD", "");
+      return { name: code === "XBT" ? "BTC" : code, pct: p.target_pct, color: COLORS[code] || "var(--acc)" };
+    });
+    if (!parts.length) return;
+    parts.push({ name: "Cash", pct: s.cash_target_pct, color: "var(--mut)" });
+    var bar = $("mix"), lbl = $("mixlbl"), invested = 0;
+    var pct = function (x) { return Math.round(x * 10) / 10 + "%"; };
+    bar.innerHTML = "";
+    lbl.innerHTML = "";
+    parts.forEach(function (p) {
+      if (p.name !== "Cash") invested += p.pct;
+      var seg = document.createElement("span");
+      seg.style.width = p.pct + "%";
+      seg.style.background = p.color;
+      seg.title = p.name + " " + pct(p.pct);
+      bar.appendChild(seg);
+      var item = document.createElement("span");
+      item.innerHTML = "<i style=\"background:" + p.color + "\"></i>" + p.name + " <b>" + pct(p.pct) + "</b>";
+      lbl.appendChild(item);
+    });
+    $("mixnote").textContent = pct(invested) + " invested, " + pct(s.cash_target_pct) + " cash" +
+      (s === POLICY ? ": the bull-market targets." : ", as the bot targets it today.") +
+      " A coin in a bear regime targets half its share; the rest waits in cash.";
+  }
+
+  // The account's value: live from Kraken, else the bot's last daily snapshot.
+  function describe() {
+    var note = $("start-note"), again = $("use-account");
+    again.hidden = !(edited && account);
+    if (account) again.textContent = "Use the account value (" + money.format(account.value) + ")";
+    if (edited) note.textContent = "Your own value.";
+    else if (account && account.live) note.textContent = "Live Kraken balance.";
+    else if (account) note.textContent = "Kraken unreachable: last known balance, " + account.date + ".";
+    else if (reached) note.textContent = "No Kraken connection and no saved balance yet: enter a value.";
+    else note.textContent = "Could not reach the bot: enter a value.";
+  }
+  function useAccount() {
+    if (!account) return;
+    edited = false;
+    start.value = Math.round(account.value * 100) / 100;
+    render();
+    describe();
+  }
+  async function loadAccount() {
+    var s = null;
+    try { s = await (await fetch("/api/status")).json(); } catch (e) { s = null; }
+    if (s) {
+      reached = true;
+      $("dot").className = "dot " + (s.running ? "on" : "off");
+      $("stext").textContent = s.running ? "Running" : "Stopped";
+      if (s.kraken_ok) account = { value: s.total_usd, live: true };
+      else if (s.last_known_total_usd != null) account = { value: s.last_known_total_usd, live: false, date: s.last_known_date };
+      else account = null;
+      drawMix(s);
+    }
+    if (account && !edited) useAccount();
+    else describe();
+  }
+
+  start.addEventListener("input", function () { edited = true; describe(); render(); });
+  [weekly, rate].forEach(function (input) { input.addEventListener("input", render); });
+  range.addEventListener("input", function () { rate.value = range.value; render(); });
+  Array.prototype.forEach.call(document.querySelectorAll(".preset"), function (b) {
+    b.addEventListener("click", function () { rate.value = b.dataset.rate; render(); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".yr"), function (b) {
+    b.addEventListener("click", function () { years = parseInt(b.dataset.years, 10); render(); });
+  });
+  $("use-account").addEventListener("click", useAccount);
+  $("reset").addEventListener("click", function () {
+    weekly.value = DEFAULTS.weekly;
+    rate.value = DEFAULTS.rate;
+    years = DEFAULTS.years;
+    if (account) useAccount(); else render();
+  });
+
+  var resized = null;
+  window.addEventListener("resize", function () { clearTimeout(resized); resized = setTimeout(render, 150); });
+
+  load();
+  drawMix(POLICY);
+  render();
+  loadAccount();
+  setInterval(loadAccount, 60000);
+}());
+</script>
+</body>
+</html>

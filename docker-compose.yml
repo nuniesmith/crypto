@@ -1,72 +1,74 @@
-# crypto — edge reverse proxy for 7gram.xyz
+# crypto: the Kraken regime bot, on princess.
 #
-# One container: nginx terminates TLS for every *.7gram.xyz subdomain and
-# proxies over the Tailscale network to the home servers:
-#   freddy   (${FREDDY_TAILSCALE_IP})   — nextcloud, photoprism, authentik, …
-#   sullivan (${SULLIVAN_TAILSCALE_IP}) — emby, plex, *arr stack, …
+# One container. No ports, no web UI: the logs are the interface.
 #
-# TLS certs live in the external `ssl-certs` Docker volume, populated by the
-# CI/CD pipeline (Let's Encrypt wildcard via Cloudflare DNS-01) — same
-# mechanism as freddy. Create once: docker volume create ssl-certs
+#   docker compose logs -f crypto-bot        # follow the bot (timestamps are UTC)
+#   docker compose ps                        # state + health
+#
+# The CI/CD workflow pushes the commit to the deploy user's checkout and
+# runs scripts/deploy.sh, which writes .env from the GitHub secrets and
+# variables, compiles the bot here (`docker compose build`) and recreates
+# the container. Nothing in .env is ever committed.
+#
+# princess also runs the 7gram.xyz nginx edge, from its own repo and compose
+# project. This project has a fixed name and publishes no ports, so the two
+# never touch.
 
-x-logging: &default-logging
-    driver: json-file
-    options:
-        max-size: "10m"
-        max-file: "3"
+name: crypto
 
 services:
-    nginx:
+    crypto-bot:
         build:
             context: .
-            dockerfile: ./docker/nginx/Dockerfile
-        container_name: nginx
-        environment:
-            TZ: ${TZ:-America/Toronto}
-            SSL_DOMAIN: ${SSL_DOMAIN:-7gram.xyz}
-            # Tailnet IPs of the backend servers. The entrypoint substitutes
-            # these over the baked-in defaults in nginx.conf at startup.
-            FREDDY_TAILSCALE_IP: ${FREDDY_TAILSCALE_IP:-100.106.65.55}
-            SULLIVAN_TAILSCALE_IP: ${SULLIVAN_TAILSCALE_IP:-100.87.125.19}
-        volumes:
-            - ssl-certs:/etc/letsencrypt-volume:ro
-        # Tailscale runs on the HOST; the container reaches the 100.x backends
-        # through the host's tailscale0 interface via default Docker NAT.
-        #
-        # TAILNET-ONLY: ports bind to the host's Tailscale IP (BIND_IP, set by
-        # `run.sh setup-env` from `tailscale ip -4`). Docker-published ports
-        # bypass UFW, so binding to the tailscale IP — not firewall rules — is
-        # what keeps the public Linode IP dark. Local dev falls back to
-        # 127.0.0.1.
-        ports:
-            - "${BIND_IP:-127.0.0.1}:80:80"
-            - "${BIND_IP:-127.0.0.1}:443:443"
+            dockerfile: docker/Dockerfile
+            args:
+                # One rustc at a time: princess has 1 GB of RAM.
+                CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-1}
+        image: crypto-bot:latest
+        container_name: crypto-bot
+        init: true
         restart: unless-stopped
+        # The deploy user's uid:gid (deploy.sh writes them to .env), so the
+        # state files on the host belong to that user.
+        user: "${CRYPTO_UID:-10001}:${CRYPTO_GID:-10001}"
+        environment:
+            # dry-run (default) | live | paper: see docker/entrypoint.sh.
+            CRYPTO_BOT_MODE: ${CRYPTO_BOT_MODE:-dry-run}
+            # 1 lets live start from a state.json that never ran live.
+            CRYPTO_BOT_ALLOW_FRESH_LIVE: ${CRYPTO_BOT_ALLOW_FRESH_LIVE:-0}
+            KRAKEN_API_KEY: ${KRAKEN_API_KEY:-}
+            KRAKEN_API_SECRET: ${KRAKEN_API_SECRET:-}
+            # Optional: startup, daily (15:00 UTC), weekly and monthly reports.
+            CRYPTO_DISCORD_WEBHOOK_URL: ${CRYPTO_DISCORD_WEBHOOK_URL:-}
+            RUST_LOG: ${RUST_LOG:-info}
+            # Plain text logs (no ANSI colour codes). Set NO_COLOR= to get colours.
+            NO_COLOR: ${NO_COLOR-1}
+        volumes:
+            # state.json (deposit baseline, ledger, regimes), journal.jsonl
+            # and balances.json, in <data dir>/paper. On princess:
+            # ~/crypto-data, outside the checkout.
+            - ${CRYPTO_DATA_DIR:-./data}:/app/data
+        read_only: true
+        tmpfs:
+            - /tmp
+        cap_drop:
+            - ALL
         security_opt:
             - no-new-privileges:true
-        logging: *default-logging
-        networks:
-            - crypto
+        # SIGTERM lets the current one-minute cycle finish and save first.
+        stop_grace_period: 2m
         healthcheck:
-            # Port 80's default server answers /health for any Host; the HTTPS
-            # default server is the 444 catch-all, so a bare-IP HTTPS probe
-            # would be dropped by design.
-            test: ["CMD-SHELL", "curl -sf http://localhost/health || exit 1"]
+            test: ["CMD", "/usr/local/bin/entrypoint.sh", "healthcheck"]
             interval: 30s
-            timeout: 5s
+            timeout: 10s
             retries: 3
-            start_period: 15s
+            start_period: 2m
+        logging:
+            driver: json-file
+            options:
+                max-size: "10m"
+                max-file: "5"
         deploy:
             resources:
                 limits:
                     memory: 256M
-
-volumes:
-    # SSL certificates volume (shared between CI/CD and nginx).
-    # External — created by CI/CD (or `run.sh start`), not managed by compose.
-    ssl-certs:
-        external: true
-
-networks:
-    crypto:
-        driver: bridge

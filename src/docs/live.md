@@ -1,49 +1,63 @@
-# Live runbook — oryx
+# Live runbook — princess
 
-What is running: **crypto-bot LIVE** on **oryx**, in Docker, Kraken spot, the
-six-coin trend policy (see the [README](../README.md)).
+What is running: **crypto-bot** on **princess** (a 1 GB Linode), in Docker,
+Kraken spot, the trend policy described in the [README](../README.md). Setup,
+secrets and the cutover from oryx are in the [top-level README](../../README.md).
 
 ## Process
 
 | | |
 |---|---|
-| Container | `crypto-bot-live`, compose service `crypto-bot` in `nuniesmith/oryx` (`/home/actions/oryx/docker-compose.yml`) |
-| Image | `ghcr.io/nuniesmith/crypto:latest` (the deploy pulls, never builds) |
-| Command | `crypto-bot webui --port 8090 --autostart`: the web UI starts the loop (`live --confirm I_UNDERSTAND_REAL_MONEY --loop`) as its child and restarts it if it dies |
-| Env | `/home/actions/oryx/.env`, written by oryx's CI/CD (`KRAKEN_API_KEY`, `KRAKEN_API_SECRET`, the Discord webhook) |
-| State | `/home/actions/oryx/data/crypto-bot/paper/state.json` and `journal.jsonl` (`CRYPTO_BOT_ROOT=/app`, `./data/crypto-bot` mounted at `/app/data`) |
-| Health | `curl -fsS http://127.0.0.1:8090/api/status`: 503 while a wanted loop is down or quiet |
+| Container | `crypto-bot`, compose project `crypto`, in the deploy user's `~/crypto` ([`docker-compose.yml`](../../docker-compose.yml)) |
+| Image | `crypto-bot:latest`, compiled on princess by every deploy; `crypto-bot:last-good` is the last one that passed its healthcheck |
+| Command | [`docker/entrypoint.sh`](../../docker/entrypoint.sh) picks it from `CRYPTO_BOT_MODE`: `live` runs `live --confirm I_UNDERSTAND_REAL_MONEY --loop`, `dry-run` (the default) `live --dry-run --loop`, `paper` `paper --loop` |
+| Env | `~/crypto/.env` (mode 600), rewritten by every deploy from the repo's GitHub secrets and variables |
+| State | `~/crypto-data/paper/`: `state.json`, `journal.jsonl`, `balances.json` (`CRYPTO_BOT_ROOT=/app`, `~/crypto-data` mounted at `/app/data`) |
+| Health | `docker compose ps`: healthy while the loop keeps writing `balances.json` (live) or `state.json` (other modes), at most 10 minutes old |
 
-The systemd units in `scripts/` are retired (the container replaced them on
-2026-10-14). Never run one beside the container: two loops on one account
-trade against each other and clash on the API nonce.
+The entrypoint refuses `live` from a `state.json` that was not last run live
+(a fresh directory, or one a dry run wrote): starting live there would adopt the
+whole wallet at today's prices and re-size every coin. Import the live state
+first, or set `CRYPTO_BOT_ALLOW_FRESH_LIVE=1` to start from scratch on purpose.
+
+The systemd units in `scripts/` are retired. Never run one, or a second
+container, beside this one: two loops on one account trade against each other
+and clash on the API nonce.
 
 ## Deploy
 
-Merge to `main`. [`docker-publish.yml`](../.github/workflows/docker-publish.yml)
-builds and pushes the image, then starts `ci-cd.yml` in `nuniesmith/oryx`, which
-pulls it and recreates the container. That needs the `ORYX_DEPLOY_TOKEN`
-secret; without it the job fails rather than reporting a deploy that never
-happened. A restart sends a Discord startup snapshot and flattens nothing.
+Merge to `main`. [`ci-cd.yml`](../../.github/workflows/ci-cd.yml) runs the
+tests. It then pushes the commit to princess over Tailscale and runs
+[`scripts/deploy.sh`](../../scripts/deploy.sh) there. The script writes
+`.env`, builds the new image while the old container keeps running, recreates
+the container and waits for the healthcheck. A failed build changes nothing.
+After a failed healthcheck, `scripts/deploy.sh --rollback` (or Run workflow →
+`rollback`) returns to `crypto-bot:last-good`. A restart sends a Discord
+startup snapshot and flattens nothing.
 
 ## Looking at it
 
+As the deploy user on princess:
+
+| | |
+|---|---|
+| The log, which is the interface (UTC) | `docker compose logs -f crypto-bot` |
+| State and health | `docker compose ps` |
+| The healthcheck's last results | `docker inspect -f '{{json .State.Health}}' crypto-bot` |
+| The forward test (public candles only) | `docker compose run --rm crypto-bot forward --actual` |
+
+All of them run in `~/crypto`.
+
+**Not** `crypto-bot status`, `report`, `live --dry-run` or `rebalance` while
+the loop runs: each opens its own private-API session on the live key, and
+Kraken rejects one of the two callers (`EAPI:Invalid nonce`). Stop the loop
+first:
+
 ```bash
-curl -s http://127.0.0.1:8090/api/status | jq .          # or the web UI: crypto.7gram.xyz / oryx:8090
-docker logs --tail 50 crypto-bot-live
-docker inspect -f '{{.State.Health.Status}}' crypto-bot-live
-docker exec crypto-bot-live crypto-bot forward --actual   # the forward test: public candles only
+docker compose stop crypto-bot && docker compose run --rm crypto-bot status; docker compose start crypto-bot
 ```
 
-**Not** `crypto-bot status`, `report` or `live --dry-run` while the loop
-runs: each opens its own private-API session on the live key, and Kraken
-rejects one of the two callers (`EAPI:Invalid nonce`). The web UI exists so
-nothing else has to ask Kraken: it reads the balance snapshot the loop writes.
-
-For a dry run, stop the loop first (Stop in the web UI), and point
-`CRYPTO_BOT_ROOT` at a copy of the data unless you mean to write the live
-state: a binary built anywhere else reads and writes the checkout it was
-compiled in.
+Never run `paper` here: it writes the same `state.json` as live.
 
 ## Safety
 
@@ -68,7 +82,7 @@ compiled in.
 
 ## Not live
 
-Anything outside the six coins. Adding coins lost in the basket study
+Anything outside BTC, ETH and SOL (LINK, XRP and INJ are at 0% since policy v4). Adding coins lost in the basket study
 (point-in-time picks cost 2.4–3.7% a year), and monthly trending-coin picks
 lost too: [basket-study-2026-10-16.md](basket-study-2026-10-16.md),
 [janus-and-crates-2026-10-17.md](janus-and-crates-2026-10-17.md).

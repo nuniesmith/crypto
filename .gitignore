@@ -1,0 +1,12 @@
+# Written by scripts/deploy.sh on the server from the GitHub secrets: the
+# Kraken key lives in it. Never commit it.
+.env
+.env.*
+!.env.example
+
+# Bot state when the container runs from a checkout by hand (princess keeps
+# it in ~/crypto-data, outside the checkout).
+/data/
+
+# Cargo build output
+target/

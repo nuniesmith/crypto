@@ -1,0 +1,9 @@
+# The build context is the repo root, and the image needs only the bot, the
+# crates it depends on by path, and the entrypoint. Everything else stays
+# out, above all .env (the Kraken key) and the bot's data dir.
+*
+!crates/
+!src/bot/
+!docker/entrypoint.sh
+
+**/target/

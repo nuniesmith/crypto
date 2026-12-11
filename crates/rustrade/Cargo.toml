@@ -1,0 +1,116 @@
+# ============================================================================
+# rustrade — Open-source trading bot framework
+# ============================================================================
+#
+# Crate layout
+# ------------
+#   rustrade-core       : types, traits, buses — zero runtime, zero deps on I/O
+#   rustrade-supervisor : service lifecycle with backoff + circuit breakers
+#   rustrade-risk       : generic risk primitives (sizing, breakers, session PnL)
+#   rustrade-backtest   : replay engine — depends on core, NOT on supervisor
+#   rustrade            : facade crate — re-exports everything + Bot builder
+#
+# Design rules
+# ------------
+#   1. `rustrade-core` has zero optional features. Everything else can be cut.
+#   2. `rustrade-core` does not depend on any other internal crate.
+#   3. `rustrade-backtest` must never be a dep of `rustrade-core` (live-trading
+#      binaries should not pull in backtest code).
+#   4. Exchange integrations live in separate crates (e.g. `exchange-apiws`).
+#      `rustrade` only defines the traits they implement.
+#   5. Indicators live in separate crates (e.g. `indicators-ta`). `rustrade`
+#      does not ship any indicator implementations — just the `Brain` trait
+#      that consumes them.
+#
+# Build status (0.1.0)
+# --------------------
+#   ✅ rustrade-core        — complete, 30 unit + 7 doc tests
+#   ✅ rustrade-supervisor  — complete, full restart/backoff/lifecycle port
+#   ✅ rustrade-risk        — complete, 29 unit + 3 doc tests
+#   ✅ rustrade-backtest    — complete, CSV loader + Sharpe/Sortino + multi-symbol
+#   ✅ rustrade             — complete facade, Bot builder + supervised services
+#   ✅ examples             — noop / sma-cross / multi-brain / embed-in-service
+# ============================================================================
+
+[workspace]
+members = [
+    "crates/rustrade-core",
+    "crates/rustrade-supervisor",
+    "crates/rustrade-risk",
+    "crates/rustrade-backtest",
+    "crates/rustrade",
+    "examples/noop-bot",
+    "examples/sma-cross-bot",
+    "examples/multi-brain-bot",
+    "examples/embed-in-service",
+]
+# `fuzz/` is a nightly-only cargo-fuzz crate (needs libFuzzer + -Zsanitizer).
+# Excluded so `cargo build/test --workspace` on stable never tries to build
+# it. It also carries its own `[workspace]` table to fully detach.
+exclude = ["fuzz"]
+resolver = "3"
+
+[workspace.package]
+version      = "0.5.2"
+edition      = "2024"
+authors      = ["nuniesmith"]
+license      = "MIT"
+repository   = "https://github.com/nuniesmith/fks"
+rust-version = "1.94.1"
+
+[workspace.dependencies]
+# Async runtime
+tokio        = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tokio-util   = { version = "0.7", features = ["rt"] }
+async-trait  = "0.1"
+futures-util = { version = "0.3", default-features = false }
+
+# Error handling
+anyhow    = "1"
+thiserror = "2"
+
+# Serialisation
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Tracing
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Observability (optional in downstream crates)
+prometheus = "0.14"
+
+# Randomness (used by supervisor backoff jitter)
+rand = "0.10"
+
+# Property-based testing (dev-only in downstream crates)
+proptest = "1"
+
+# Internal — `version` must track [workspace.package].version above so a
+# `cargo publish` resolves each path dependency to its just-bumped sibling.
+# Keep all five in lockstep with the workspace version on every release.
+rustrade            = { path = "crates/rustrade",            version = "0.5.2", package = "rustrade-framework" }
+rustrade-backtest   = { path = "crates/rustrade-backtest",   version = "0.5.2" }
+rustrade-core       = { path = "crates/rustrade-core",       version = "0.5.2" }
+rustrade-risk       = { path = "crates/rustrade-risk",       version = "0.5.2" }
+rustrade-supervisor = { path = "crates/rustrade-supervisor", version = "0.5.2" }
+
+# ============================================================================
+# Profiles
+# ============================================================================
+
+[profile.release]
+opt-level     = 3
+lto           = "thin"
+codegen-units = 16
+strip         = true
+debug         = false
+panic         = "abort"
+
+[profile.release-with-debug]
+inherits = "release"
+debug    = true
+strip    = false

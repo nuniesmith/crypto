@@ -1,6 +1,6 @@
 # crypto — a long-term Kraken bot in Rust
 
-One Kraken spot account, held for the long term: six coins and cash at fixed
+One Kraken spot account, held for the long term: three coins and cash at fixed
 target weights, each coin halved while it is in a bear market and restored when
 the bull returns. It trades a handful of times a year: on a regime flip, to
 invest a deposit, or when told to. Everything here is Rust; the Python research
@@ -10,25 +10,31 @@ that chose the policy is archived ([docs/research-code.md](docs/research-code.md
 
 | | |
 |---|---|
-| Where | Docker container `crypto-bot-live` on **oryx**, from the compose file in `nuniesmith/oryx` (`/home/actions/oryx`) |
-| Image | `ghcr.io/nuniesmith/crypto:latest`, built from `bot/` by [`docker-publish.yml`](.github/workflows/docker-publish.yml) |
-| Command | `crypto-bot webui --port 8090 --autostart`: the web UI, which starts and supervises the trading loop (`crypto-bot live --loop`) |
-| Web UI | port 8090 (proxied as crypto.7gram.xyz): dashboard, start/stop, forecast calculator; `/api/status` is the container healthcheck |
-| State | `/home/actions/oryx/data/crypto-bot/paper/state.json` (`CRYPTO_BOT_ROOT=/app` in the container) |
-| Deploy | merge to `main` → the workflow builds and pushes the image → it starts oryx's `ci-cd.yml` (`ORYX_DEPLOY_TOKEN`), which pulls and restarts the container |
+| Where | Docker container `crypto-bot` on **princess** (Linode), compose project `crypto` in the deploy user's `~/crypto`: see the [top-level README](../README.md) |
+| Image | `crypto-bot:latest`, compiled on princess from this repo by [`docker/Dockerfile`](../docker/Dockerfile) |
+| Command | the trading loop itself, picked by `CRYPTO_BOT_MODE` in [`docker/entrypoint.sh`](../docker/entrypoint.sh): `live --confirm I_UNDERSTAND_REAL_MONEY --loop`, `live --dry-run --loop` (the default) or `paper --loop`. No web UI: the log is the interface |
+| State | `~/crypto-data/paper/state.json` on princess (`CRYPTO_BOT_ROOT=/app`, `~/crypto-data` mounted at `/app/data`) |
+| Deploy | merge to `main` → [`ci-cd.yml`](../.github/workflows/ci-cd.yml) tests, pushes the commit to princess over Tailscale and runs [`scripts/deploy.sh`](../scripts/deploy.sh) there |
+
+Until the cutover described in the top-level README, the live trader is still
+the FKS-managed `fks-bot-crypto-regime` on oryx. Never run both live.
 
 ## The policy (`bot/src/alloc.rs`, `bot/src/regime.rs`)
 
+Policy v4 (2026-12-02):
+
 | BTC | ETH | SOL | LINK | XRP | INJ | Cash |
 |---|---|---|---|---|---|---|
-| 44% | 22% | 12% | 5% | 5% | 5% | 7% |
+| 44% | 22% | 12% | 0% | 0% | 0% | 22% |
 
 Those are the bull-market targets, as shares of the account's **total** value.
+LINK, XRP and INJ stay in the code at 0%: the basket study found the
+hindsight-picked satellites lost under rules you could have followed at the time.
 
 - **Trend rule.** A coin turns bear when its daily close falls more than 5%
   below its 200-day average, and bull when it rises more than 5% above. Inside
   that band the regime holds. In a bear a coin targets half its weight; cash
-  takes the rest (7% with every coin bull, up to 53.5% with all six bear).
+  takes the rest (22% with every coin bull, up to 61% with all three bear).
 - **No drift rebalancing.** A coin's holding changes only when its own regime
   flips, when a deposit is invested, on a move onto a new policy, or on the
   `rebalance` command. The research found that rebalancing on drift added about
@@ -50,16 +56,18 @@ Why these coins and this rule: [docs/basket-study-2026-10-16.md](docs/basket-stu
 
 ## Supervision
 
-- The web UI owns the loop. A loop that exits is reported to Discord and
-  restarted with backoff (30 s doubling to 30 min). `/api/status` answers 503,
-  and the container turns unhealthy, while a wanted loop is down or has
-  stopped writing its balance snapshot.
+- Docker owns the loop (`restart: unless-stopped`). The healthcheck turns the
+  container unhealthy when the loop stops writing: `balances.json` in live
+  mode (written after each successful Kraken Balance read), `state.json`
+  otherwise, more than 10 minutes old.
+- SIGTERM (`docker stop`, every redeploy) lets the cycle in progress finish
+  and save before the loop exits.
 - Every hour the loop checks Kraken's closed orders for trades it did not
   place, and alerts on Discord.
-- **One process calls Kraken's private API: the trading loop.** The web UI
-  reads the loop's balance snapshot instead, because a second caller on the
-  same key causes `EAPI:Invalid nonce`. For the same reason, do not run
-  `status`, `report` or `live --dry-run` with the live key while the loop runs.
+- **One process calls Kraken's private API: the trading loop.** A second
+  caller on the same key causes `EAPI:Invalid nonce`, so do not run `status`,
+  `report`, `live --dry-run` or `rebalance` with the live key while the loop
+  runs.
 - Discord reports: on startup, daily at 15:00 UTC, weekly on Monday, monthly
   on the 1st.
 
@@ -68,7 +76,7 @@ Runbook: [docs/live.md](docs/live.md).
 ## Commands
 
 ```text
-crypto-bot webui [--port 8090] [--autostart]     dashboard + start/stop + forecast (what the container runs)
+crypto-bot webui [--port 8090] [--autostart]     dashboard + start/stop + forecast (not used on princess)
 crypto-bot live --confirm I_UNDERSTAND_REAL_MONEY --loop
 crypto-bot live --dry-run                        real wallet read, no orders (private API: not beside a running loop)
 crypto-bot rebalance --dry-run | --confirm I_UNDERSTAND_REAL_MONEY
@@ -98,8 +106,10 @@ docs/                    runbook, study write-ups, the research-code archive
 scripts/                 run-bot.sh for a local build; the retired systemd units
 ```
 
-Crates (nuniesmith): [`exchange-apiws`](https://github.com/nuniesmith/exchange-apiws)
-0.12 (Kraken REST), [`indicators-ta`](https://github.com/nuniesmith/indicators-ta) 0.3.1 (`sma_band`, the 200-day rule behind `regime.rs`) and `rustrade-framework` 0.5.2 (`live.rs` implements its `ExchangeClient` for Kraken).
+Crates (nuniesmith), vendored in [`../crates`](../crates/README.md) because none
+is on crates.io: `exchange-apiws` 0.12 (Kraken REST), `indicators-ta` 0.3.1
+(`sma_band`, the 200-day rule behind `regime.rs`) and `rustrade-framework`
+0.5.2 (`live.rs` implements its `ExchangeClient` for Kraken).
 
 ## Research
 

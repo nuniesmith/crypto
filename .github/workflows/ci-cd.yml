@@ -1,13 +1,27 @@
-name: 👑 Crypto Deploy
+name: 🪙 Crypto Bot CI/CD
 
-# Edge deploy, mirroring freddy's pipeline: dns-update -> deploy -> summary.
-# - Deploys over Tailscale (runner joins as an ephemeral tag:ci node).
-# - SSL: wildcard Let's Encrypt cert via Cloudflare DNS-01, generated on the
-#   runner, shipped into the external `ssl-certs` Docker volume.
-# - DNS: apex + wildcard A records -> crypto's TAILSCALE IP (same model as
-#   freddy today: only devices on the tailnet can reach anything; the public
-#   Linode IP serves nothing). Cutover away from freddy ONLY runs when
-#   explicitly requested (workflow_dispatch + update_dns). See docs/CUTOVER.md.
+# test   — every push and pull request: rustfmt, clippy -D warnings, the
+#          bot's tests, regime-replay, shellcheck, the compose file.
+# deploy — main only (push, or Run workflow): join the tailnet, push this
+#          commit into ~/crypto on princess over SSH as PROD_SSH_USER, then
+#          scripts/deploy.sh there compiles the bot into a new image and
+#          restarts the container. A failed build leaves the running bot alone.
+#
+# Secrets (Settings → Secrets and variables → Actions; scripts/generate-secrets.sh
+# prints the PROD_* ones):
+#   PROD_TAILSCALE_IP, PROD_SSH_KEY, PROD_SSH_USER, PROD_SSH_PORT (default 22;
+#     user and port may be variables instead)
+#   TAILSCALE_OAUTH_CLIENT_ID, TAILSCALE_OAUTH_SECRET
+#   KRAKEN_API_KEY, KRAKEN_API_SECRET   (required for live)
+#   CRYPTO_DISCORD_WEBHOOK_URL          (optional: the bot's own reports)
+#   DISCORD_WEBHOOK_ACTIONS             (optional: deploy notifications)
+# Variables:
+#   CRYPTO_BOT_MODE             dry-run (default) | live | paper
+#   CRYPTO_BOT_ALLOW_FRESH_LIVE 1 lets live start without a live state (README: Cutover)
+#   RUST_LOG                    default info
+#
+# The repo is public, so these logs are too: deploy.sh --ci keeps the bot's
+# own log lines (deposits, balances, orders) on princess.
 
 on:
     push:
@@ -15,125 +29,142 @@ on:
         paths-ignore:
             - "**.md"
             - "docs/**"
+            - "src/docs/**"
+            - ".env.example"
             - ".gitignore"
-            # Editing the daily updater is no reason to rebuild and restart the edge.
-            - ".github/workflows/daily-update.yml"
+            - "LICENSE"
+    pull_request:
+        branches: [main]
+        paths-ignore:
+            - "**.md"
+            - "docs/**"
+            - "src/docs/**"
     workflow_dispatch:
         inputs:
-            skip_deploy:
-                description: Skip the deploy job
-                type: boolean
-                default: false
-            update_dns:
-                description: "Point 7gram.xyz DNS at crypto (CUTOVER — moves traffic off freddy)"
-                type: boolean
-                default: false
-            force_ssl_regen:
-                description: Force SSL certificate regeneration
-                type: boolean
-                default: false
-            use_staging_certs:
-                description: Use Let's Encrypt staging environment
-                type: boolean
-                default: false
-    schedule:
-        # Weekly — keeps the wildcard cert renewed (<30 days triggers regen)
-        - cron: "0 3 * * 0"
+            action:
+                description: "deploy: build and restart. rollback: back to the last image that passed its healthcheck (no build)."
+                type: choice
+                options: [deploy, rollback]
+                default: deploy
 
 permissions:
     contents: read
 
-# A newer push used to CANCEL a deploy already running on the host, which can
-# leave it halfway through stopping and starting containers. On 2026-09-25 a
-# burst of merges cancelled crypto's deploy after 85 seconds on the box.
-# Deploys now queue behind the running one instead; GitHub keeps only the
-# newest pending run, so a burst still ends with the latest commit deployed.
-# Pull-request runs only test, so a new push may still cancel the old one.
+# Deploys queue behind the one running (a cancelled deploy could stop the
+# bot halfway through a restart); GitHub keeps only the newest pending run,
+# so a burst of merges still ends with the latest commit deployed. Pull
+# request runs only test, so a newer push cancels the older run.
 concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-    SERVER_NAME: crypto
-    PROJECT_PATH: crypto
-    DOMAIN: 7gram.xyz
+    CARGO_TERM_COLOR: always
 
 jobs:
-    # ==========================================================================
-    # DNS — deliberate cutover only (unlike freddy, never runs on plain push)
-    # ==========================================================================
-    dns-update:
-        name: 🌐 DNS Cutover
+    test:
+        name: 🧪 Test
+        # A rollback builds nothing, so it does not wait for the tests.
+        if: inputs.action != 'rollback'
         runs-on: ubuntu-latest
-        if: github.event_name == 'workflow_dispatch' && inputs.update_dns
-        steps:
-            - name: 🔌 Connect to Tailscale
-              id: tailscale
-              uses: nuniesmith/actions/.github/actions/tailscale-connect@main
-              with:
-                  oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
-                  oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
-
-            - name: 🎯 Resolve crypto's tailnet IP
-              id: target
-              env:
-                  OVERRIDE: ${{ secrets.PRINCESS_TAILSCALE_IP }}
-              run: |
-                  IP=""
-                  case "$OVERRIDE" in
-                    100.*) IP="$OVERRIDE" ;;
-                  esac
-                  if [ -z "$IP" ]; then
-                    IP=$(tailscale ip -4 crypto 2>/dev/null | head -1) || true
-                  fi
-                  if [ -z "$IP" ]; then
-                    IP=$(tailscale status --json 2>/dev/null \
-                      | jq -r '.Peer[]? | select(.HostName == "crypto") | .TailscaleIPs[]?' \
-                      | grep '^100\.' | head -1) || true
-                  fi
-                  if [ -z "$IP" ]; then
-                    echo "::error::crypto is not on the tailnet — provision it before cutting DNS over"
-                    exit 1
-                  fi
-                  echo "ip=$IP" >> "$GITHUB_OUTPUT"
-                  echo "::notice::DNS will point at $IP"
-
-            - name: 🌐 Update DNS records (apex + wildcard → crypto tailnet IP)
-              id: dns-crypto
-              uses: nuniesmith/actions/.github/actions/cloudflare-dns-update@main
-              with:
-                  api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-                  zone-id: ${{ secrets.CLOUDFLARE_ZONE_ID }}
-                  record-name: ${{ env.DOMAIN }}
-                  # TAILNET-ONLY (freddy's exact model): records point at the
-                  # 100.x Tailscale IP, so only devices logged into the tailnet
-                  # can reach any service. proxied MUST stay false — Cloudflare
-                  # cannot reach CGNAT addresses.
-                  record-content: ${{ steps.target.outputs.ip }}
-                  record-type: A
-                  ttl: "1"
-                  proxied: "false"
-                  additional-records: |
-                      [
-                        {"name": "*.7gram.xyz", "content": "${{ steps.target.outputs.ip }}"}
-                      ]
-
-    # ==========================================================================
-    # DEPLOY
-    # ==========================================================================
-    deploy:
-        name: 🚀 Deploy to Crypto
-        runs-on: ubuntu-latest
-        needs: [dns-update]
-        # needs is satisfied also when dns-update is skipped
-        if: |
-            always() &&
-            (needs.dns-update.result == 'success' || needs.dns-update.result == 'skipped') &&
-            github.event_name != 'pull_request' &&
-            (github.event_name != 'workflow_dispatch' || !inputs.skip_deploy)
+        timeout-minutes: 30
         steps:
             - name: 📥 Checkout
               uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            # Keep in step with RUST_VERSION in docker/Dockerfile, so CI
+            # compiles with the compiler princess builds with.
+            - name: 🦀 Rust 1.96
+              uses: dtolnay/rust-toolchain@master
+              with:
+                  toolchain: "1.96"
+                  components: clippy, rustfmt
+
+            - name: 🗄️ Cargo cache
+              uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: |
+                      src/bot -> target
+                      src/tools/regime-replay -> target
+
+            - name: 🎨 rustfmt
+              run: |
+                  cargo fmt --manifest-path src/bot/Cargo.toml -- --check
+                  cargo fmt --manifest-path src/tools/regime-replay/Cargo.toml -- --check
+
+            - name: 🔍 clippy (bot)
+              working-directory: src/bot
+              run: cargo clippy --all-targets --locked -- -D warnings
+
+            - name: 🧪 cargo test (bot)
+              working-directory: src/bot
+              run: cargo test --locked
+
+            - name: 🔍 clippy (regime-replay)
+              working-directory: src/tools/regime-replay
+              run: cargo clippy --all-targets --locked -- -D warnings
+
+            - name: 🐚 shellcheck
+              run: shellcheck scripts/*.sh docker/entrypoint.sh src/scripts/*.sh
+
+            - name: 🐳 compose file
+              run: docker compose config --quiet
+
+    deploy:
+        name: 🚀 Deploy to princess
+        needs: test
+        if: >-
+            ${{ !cancelled() && github.ref == 'refs/heads/main'
+            && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+            && (needs.test.result == 'success' || (inputs.action == 'rollback' && needs.test.result == 'skipped')) }}
+        runs-on: ubuntu-latest
+        # The first build on the 1 GB Linode compiles every dependency with
+        # one job; later builds reuse the cache and take a minute or two.
+        timeout-minutes: 75
+        env:
+            ACTION: ${{ inputs.action || 'deploy' }}
+            MODE: ${{ vars.CRYPTO_BOT_MODE || 'dry-run' }}
+            HAS_ACTIONS_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_ACTIONS != '' }}
+        steps:
+            - name: 📥 Checkout
+              uses: actions/checkout@v4
+              with:
+                  # Full history: the first push into a new checkout on the
+                  # server cannot come from a shallow clone.
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: ✅ Check secrets and mode
+              env:
+                  TAILSCALE_OAUTH_CLIENT_ID: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+                  TAILSCALE_OAUTH_SECRET: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+                  PROD_TAILSCALE_IP: ${{ secrets.PROD_TAILSCALE_IP }}
+                  PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+                  KRAKEN_API_KEY: ${{ secrets.KRAKEN_API_KEY }}
+                  KRAKEN_API_SECRET: ${{ secrets.KRAKEN_API_SECRET }}
+              run: |
+                  missing=""
+                  for name in TAILSCALE_OAUTH_CLIENT_ID TAILSCALE_OAUTH_SECRET PROD_TAILSCALE_IP PROD_SSH_KEY; do
+                      [ -n "${!name}" ] || missing="$missing $name"
+                  done
+                  if [ -n "$missing" ]; then
+                      echo "::error::Missing secrets:$missing (scripts/generate-secrets.sh on princess prints the PROD_* ones)"
+                      exit 1
+                  fi
+                  case "$MODE" in
+                      live | dry-run | paper) ;;
+                      *) echo "::error::The CRYPTO_BOT_MODE variable is '$MODE': use dry-run, live or paper"; exit 1 ;;
+                  esac
+                  if [ -z "$KRAKEN_API_KEY" ] || [ -z "$KRAKEN_API_SECRET" ]; then
+                      if [ "$MODE" = live ]; then
+                          echo "::error::CRYPTO_BOT_MODE is live but KRAKEN_API_KEY / KRAKEN_API_SECRET are not set"
+                          exit 1
+                      fi
+                      echo "::warning::No Kraken key: the bot runs $MODE without reading the wallet"
+                  fi
+                  echo "action=$ACTION mode=$MODE"
 
             - name: 🔌 Connect to Tailscale
               id: tailscale
@@ -141,233 +172,139 @@ jobs:
               with:
                   oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
                   oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+                  target-ip: ${{ secrets.PROD_TAILSCALE_IP }}
+                  target-ssh-port: ${{ vars.PROD_SSH_PORT || secrets.PROD_SSH_PORT || '22' }}
 
-            - name: 🎯 Locate crypto on the tailnet
-              id: target
-              env:
-                  OVERRIDE: ${{ secrets.PRINCESS_TAILSCALE_IP }}
-                  SSH_KEY: ${{ secrets.SSH_KEY }}
+            - name: ❌ Fail if Tailscale not connected
+              if: steps.tailscale.outputs.connected != 'true'
               run: |
-                  if [ "${{ steps.tailscale.outputs.connected }}" != "true" ]; then
-                    echo "::error::Runner failed to join the tailnet — check TAILSCALE_OAUTH_CLIENT_ID/SECRET (needs auth_keys scope, tag:ci)"
-                    exit 1
-                  fi
+                  echo "::error::Tailscale did not connect (check the OAuth client, and that the tailnet ACL lets tag:ci reach princess)"
+                  exit 1
 
-                  # Optional override; anything that isn't a 100.x address
-                  # (e.g. a placeholder) is ignored and we discover instead.
-                  IP=""
-                  case "$OVERRIDE" in
-                    100.*) IP="$OVERRIDE"; echo "using PRINCESS_TAILSCALE_IP override: $IP" ;;
-                  esac
-
-                  if [ -z "$IP" ]; then
-                    IP=$(tailscale ip -4 crypto 2>/dev/null | head -1) || true
-                  fi
-                  if [ -z "$IP" ]; then
-                    IP=$(tailscale status --json 2>/dev/null \
-                      | jq -r '.Peer[]? | select(.HostName == "crypto") | .TailscaleIPs[]?' \
-                      | grep '^100\.' | head -1) || true
-                  fi
-                  if [ -z "$IP" ]; then
-                    echo "::error::crypto is not on the tailnet. Run the '👑 Provision Crypto (Linode)' workflow first — it creates the server and joins it automatically."
-                    exit 1
-                  fi
-
-                  # SSH_KEY must be the actions user's key generated on the
-                  # server during provisioning.
-                  umask 077
-                  echo "$SSH_KEY" > /tmp/ssh_key_check
-                  if ! ssh-keygen -y -f /tmp/ssh_key_check >/dev/null 2>&1; then
-                    rm -f /tmp/ssh_key_check
-                    echo "::error::SSH_KEY secret is not a valid private key. After provisioning: ssh root@<public-ip> 'cat /home/actions/.ssh/id_ed25519' | gh secret set SSH_KEY -R ${{ github.repository }}"
-                    exit 1
-                  fi
-                  rm -f /tmp/ssh_key_check
-
-                  PORT="${{ secrets.SSH_PORT || '22' }}"
-                  for i in $(seq 1 12); do
-                    nc -z -w5 "$IP" "$PORT" 2>/dev/null && break
-                    echo "waiting for $IP:$PORT... (attempt $i)"
-                    sleep 5
+            - name: 🔑 SSH to princess
+              env:
+                  SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+                  SSH_HOST: ${{ secrets.PROD_TAILSCALE_IP }}
+                  # User and port may be variables instead of secrets: GitHub
+                  # hides a secret's value everywhere in the log, so a user
+                  # named crypto would turn every "crypto" into ***.
+                  SSH_PORT: ${{ vars.PROD_SSH_PORT || secrets.PROD_SSH_PORT || '22' }}
+                  SSH_USER: ${{ vars.PROD_SSH_USER || secrets.PROD_SSH_USER || 'actions' }}
+              run: |
+                  install -d -m 700 ~/.ssh
+                  printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+                  chmod 600 ~/.ssh/deploy_key
+                  # The connection runs inside the tailnet (WireGuard to the
+                  # node's own key), so trusting the host key on first use
+                  # in this fresh runner is enough.
+                  cat > ~/.ssh/config <<EOF
+                  Host princess
+                      HostName $SSH_HOST
+                      Port $SSH_PORT
+                      User $SSH_USER
+                      IdentityFile ~/.ssh/deploy_key
+                      IdentitiesOnly yes
+                      BatchMode yes
+                      StrictHostKeyChecking accept-new
+                      ConnectTimeout 20
+                      ServerAliveInterval 30
+                      ServerAliveCountMax 10
+                  EOF
+                  chmod 600 ~/.ssh/config
+                  for attempt in 1 2 3 4 5; do
+                      if ssh princess 'echo "connected to $(hostname) as $(id -un)"'; then
+                          exit 0
+                      fi
+                      echo "SSH attempt $attempt failed; retrying in $((attempt * 5))s"
+                      sleep $((attempt * 5))
                   done
-                  if ! nc -z -w5 "$IP" "$PORT" 2>/dev/null; then
-                    echo "::error::Cannot reach $IP:$PORT over the tailnet — is the server up, and does the ACL allow tag:ci -> crypto:22?"
-                    exit 1
+                  echo "::error::Cannot SSH to $SSH_USER@princess:$SSH_PORT (key, user, AllowUsers, tailnet ACL?)"
+                  exit 1
+
+            - name: 📦 Push this commit to ~/crypto on princess
+              if: env.ACTION == 'deploy'
+              run: |
+                  # The server needs no GitHub credentials: the runner pushes
+                  # the commit straight into the deploy checkout.
+                  ssh princess 'bash -s' <<'EOF'
+                  set -euo pipefail
+                  command -v git >/dev/null || { echo "::error::git is not installed on $(hostname)"; exit 1; }
+                  if [ ! -d "$HOME/crypto/.git" ]; then
+                      git init -q "$HOME/crypto"
+                      echo "created $HOME/crypto"
                   fi
-                  echo "ip=$IP" >> "$GITHUB_OUTPUT"
-                  echo "::notice::deploy target: $IP"
+                  EOF
+                  git push --force princess:crypto "HEAD:refs/deploy/main"
+                  ssh princess 'bash -s' <<'EOF'
+                  set -euo pipefail
+                  cd "$HOME/crypto"
+                  # The checkout is a deploy artifact: edits made on the
+                  # server are overwritten (and listed here first).
+                  edits="$(git status --porcelain --untracked-files=no 2>/dev/null || true)"
+                  if [ -n "$edits" ]; then
+                      echo "::warning::Overwriting local edits in ~/crypto on $(hostname):"
+                      echo "$edits"
+                  fi
+                  # Unchanged files keep their timestamps, so Docker's build
+                  # cache still matches them.
+                  git checkout -q -f -B main refs/deploy/main
+                  git log -1 --format='checked out %h %s'
+                  EOF
 
-            - name: 🔍 Check SSL certificate status
-              id: check-certs
-              if: steps.tailscale.outputs.connected == 'true'
+            - name: 🚀 Build and restart the bot
+              if: env.ACTION == 'deploy'
               env:
-                  SSH_KEY: ${{ secrets.SSH_KEY }}
+                  CRYPTO_BOT_MODE: ${{ vars.CRYPTO_BOT_MODE || 'dry-run' }}
+                  CRYPTO_BOT_ALLOW_FRESH_LIVE: ${{ vars.CRYPTO_BOT_ALLOW_FRESH_LIVE || '0' }}
+                  KRAKEN_API_KEY: ${{ secrets.KRAKEN_API_KEY }}
+                  KRAKEN_API_SECRET: ${{ secrets.KRAKEN_API_SECRET }}
+                  CRYPTO_DISCORD_WEBHOOK_URL: ${{ secrets.CRYPTO_DISCORD_WEBHOOK_URL }}
+                  RUST_LOG: ${{ vars.RUST_LOG || 'info' }}
               run: |
-                  umask 077
-                  mkdir -p ~/.ssh
-                  echo "$SSH_KEY" > ~/.ssh/id_rsa
+                  # Settings travel on SSH's stdin, never on a command line.
+                  # deploy.sh writes them to ~/crypto/.env (mode 600).
+                  for name in CRYPTO_BOT_MODE CRYPTO_BOT_ALLOW_FRESH_LIVE KRAKEN_API_KEY KRAKEN_API_SECRET CRYPTO_DISCORD_WEBHOOK_URL RUST_LOG; do
+                      value="${!name}"
+                      value="${value//$'\r'/}"
+                      printf '%s=%s\n' "$name" "${value//$'\n'/}"
+                  done | ssh princess 'bash ~/crypto/scripts/deploy.sh --ci --env-stdin'
 
-                  # needs_renewal=true when: cert missing, <30 days left, or the
-                  # issuer is not Let's Encrypt (e.g. a self-signed cert ever
-                  # landed in the volume — never let that state persist).
-                  NEEDS_RENEWAL=$(ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_rsa \
-                    -p ${{ secrets.SSH_PORT || '22' }} \
-                    ${{ secrets.SSH_USER || 'actions' }}@${{ steps.target.outputs.ip }} \
-                    "docker volume inspect ssl-certs >/dev/null 2>&1 && \
-                     docker run --rm -v ssl-certs:/certs alpine sh -c \
-                       'apk add --no-cache openssl >/dev/null 2>&1 && \
-                        openssl x509 -checkend 2592000 -noout -in /certs/live/${{ env.DOMAIN }}/fullchain.pem && \
-                        openssl x509 -issuer -noout -in /certs/live/${{ env.DOMAIN }}/fullchain.pem | grep -qi encrypt' \
-                       >/dev/null 2>&1 && echo false || echo true") || NEEDS_RENEWAL=true
+            - name: ⏪ Roll back
+              if: env.ACTION == 'rollback'
+              run: ssh princess 'bash ~/crypto/scripts/deploy.sh --ci --rollback'
 
-                  rm -f ~/.ssh/id_rsa
-                  echo "needs_renewal=$NEEDS_RENEWAL" >> "$GITHUB_OUTPUT"
-                  echo "::notice::SSL needs renewal: $NEEDS_RENEWAL (missing cert or <30 days left)"
-
-            - name: 🔐 Generate SSL Certificates (Let's Encrypt + Cloudflare DNS)
-              id: certbot
-              # continue-on-error + no self-signed fallback: if LE fails, the
-              # volume stays as-is, nginx serves its baked-in fallback cert, and
-              # the next run retries. (A self-signed cert shipped into the
-              # volume would otherwise pass the expiry check for ~11 months.)
-              continue-on-error: true
-              if: steps.tailscale.outputs.connected == 'true' && (steps.check-certs.outputs.needs_renewal == 'true' || inputs.force_ssl_regen == true)
-              uses: nuniesmith/actions/.github/actions/ssl-certbot-cloudflare@main
-              with:
-                  domain: ${{ env.DOMAIN }}
-                  # Wildcards cover all service subdomains (same set as freddy)
-                  additional-domains: "*.7gram.xyz,*.sullivan.7gram.xyz"
-                  cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-                  email: ${{ secrets.SSL_EMAIL }}
-                  propagation-seconds: 60
-                  staging: ${{ inputs.use_staging_certs || false }}
-                  fallback-to-self-signed: false
-                  deploy-to-server: false
-
-            - name: 📦 Deploy SSL certificates to ssl-certs volume
-              if: steps.certbot.outcome == 'success' && steps.tailscale.outputs.connected == 'true'
-              env:
-                  SSH_KEY: ${{ secrets.SSH_KEY }}
-              run: |
-                  umask 077
-                  mkdir -p ~/.ssh
-                  echo "$SSH_KEY" > ~/.ssh/id_rsa
-
-                  scp -o StrictHostKeyChecking=no -i ~/.ssh/id_rsa -P ${{ secrets.SSH_PORT || '22' }} \
-                    /tmp/ssl-certs.tar.gz \
-                    ${{ secrets.SSH_USER || 'actions' }}@${{ steps.target.outputs.ip }}:/tmp/ssl-certs.tar.gz
-
-                  ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_rsa -p ${{ secrets.SSH_PORT || '22' }} \
-                    ${{ secrets.SSH_USER || 'actions' }}@${{ steps.target.outputs.ip }} << 'ENDSSH'
-                  docker volume inspect ssl-certs >/dev/null 2>&1 || docker volume create ssl-certs
-                  docker run --rm -v ssl-certs:/certs -v /tmp:/tmp busybox \
-                    sh -c "cd /certs && tar -xzf /tmp/ssl-certs.tar.gz && ls -la /certs/live/ && echo 'Certificates deployed successfully'"
-                  rm -f /tmp/ssl-certs.tar.gz
-                  ENDSSH
-
-                  rm -f ~/.ssh/id_rsa
-
-            - name: 🚀 Deploy via SSH
-              id: deploy
-              if: steps.tailscale.outputs.connected == 'true'
-              uses: nuniesmith/actions/.github/actions/ssh-deploy@main
-              with:
-                  host: ${{ steps.target.outputs.ip }}
-                  port: ${{ secrets.SSH_PORT || '22' }}
-                  username: ${{ secrets.SSH_USER || 'actions' }}
-                  ssh-key: ${{ secrets.SSH_KEY }}
-                  project-path: ${{ env.PROJECT_PATH }}
-                  git-pull: false
-                  git-branch: ${{ github.ref_name }}
-                  docker-prune: false
-                  pre-deploy-command: |
-                      # Clone or update the repo at $HOME/crypto
-                      if [ -d "$HOME/${{ env.PROJECT_PATH }}/.git" ]; then
-                          cd $HOME/${{ env.PROJECT_PATH }}
-                          git fetch origin
-                          git checkout ${{ github.ref_name }}
-                          git pull origin ${{ github.ref_name }} || git reset --hard origin/${{ github.ref_name }}
-                      else
-                          git clone https://github.com/${{ github.repository }}.git $HOME/${{ env.PROJECT_PATH }}
-                          cd $HOME/${{ env.PROJECT_PATH }}
-                      fi
-
-                      # .env is generated on the server, never copied from the runner
-                      chmod +x ./run.sh 2>/dev/null || true
-                      ./run.sh setup-env
-
-                      # Override backend tailnet IPs from repo secrets when present
-                      if [ -n "${{ secrets.FREDDY_TAILSCALE_IP }}" ]; then
-                          sed -i "s|^FREDDY_TAILSCALE_IP=.*|FREDDY_TAILSCALE_IP=${{ secrets.FREDDY_TAILSCALE_IP }}|" .env
-                      fi
-                      if [ -n "${{ secrets.SULLIVAN_TAILSCALE_IP }}" ]; then
-                          sed -i "s|^SULLIVAN_TAILSCALE_IP=.*|SULLIVAN_TAILSCALE_IP=${{ secrets.SULLIVAN_TAILSCALE_IP }}|" .env
-                      fi
-                      chmod 600 .env
-                  deploy-command: |
-                      cd $HOME/${{ env.PROJECT_PATH }}
-                      if ! docker volume inspect ssl-certs >/dev/null 2>&1; then
-                          docker volume create ssl-certs
-                      fi
-                      # Build BEFORE down — keeps the edge-dark window to
-                      # seconds instead of the whole image build
-                      docker compose build nginx
-                      docker compose down --remove-orphans 2>/dev/null || true
-                      docker compose up -d --pull always --force-recreate --remove-orphans
-                      echo "✅ Deployment complete"
-                  post-deploy-command: |
-                      cd $HOME/${{ env.PROJECT_PATH }}
-                      docker compose ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null || docker ps --format "table {{.Names}}\t{{.Status}}"
-
-            - name: 🏥 Run Health Checks
-              id: health-checks
-              if: always() && steps.deploy.outcome == 'success'
-              uses: nuniesmith/actions/.github/actions/health-check@main
-              with:
-                  # Note: health-check action expects SPACE-separated container names
-                  containers: nginx
-                  ssh-host: ${{ steps.target.outputs.ip }}
-                  ssh-port: ${{ secrets.SSH_PORT || '22' }}
-                  ssh-user: ${{ secrets.SSH_USER || 'actions' }}
-                  ssh-key: ${{ secrets.SSH_KEY }}
-                  initial-delay: 15
-                  retry-count: 3
-                  retry-delay: 10
-                  fail-on-unhealthy: false
-
-            - name: 📣 Notify deployment
+            - name: 🧹 Remove the SSH key
               if: always()
+              run: rm -f ~/.ssh/deploy_key
+
+            - name: 📝 Summary
+              if: always()
+              run: |
+                  {
+                      echo "## 🪙 crypto-bot ${ACTION}: ${{ job.status }}"
+                      echo
+                      echo "| | |"
+                      echo "|---|---|"
+                      echo "| Commit | \`${GITHUB_SHA::7}\` |"
+                      echo "| Mode | \`${MODE}\` |"
+                      echo "| Host | princess |"
+                      echo
+                      echo "Logs: \`ssh princess 'cd ~/crypto && docker compose logs -f crypto-bot'\`"
+                  } >> "$GITHUB_STEP_SUMMARY"
+
+            - name: 📣 Discord
+              if: always() && env.HAS_ACTIONS_WEBHOOK == 'true'
               uses: nuniesmith/actions/.github/actions/discord-notify@main
               continue-on-error: true
               with:
                   webhook-url: ${{ secrets.DISCORD_WEBHOOK_ACTIONS }}
-                  title: "👑 Crypto Deployment"
-                  description: "Edge server (nginx + Tailscale proxy) deployment"
-                  status: ${{ steps.deploy.outcome == 'success' && 'success' || 'failure' }}
-                  include-repo-info: true
+                  title: "${{ job.status == 'success' && format('🪙 crypto-bot {0}: done', env.ACTION) || format('❌ crypto-bot {0} failed', env.ACTION) }}"
+                  description: "${{ job.status == 'success' && format('princess is running {0} in {1} mode.', github.sha, env.MODE) || 'See the workflow log. A failed build changes nothing on princess; after a failed healthcheck, Run workflow with rollback returns to the last image that passed.' }}"
+                  status: ${{ job.status == 'success' && 'success' || 'failure' }}
+                  include-repo-info: "true"
                   fields: |
                       [
-                        {"name": "Server", "value": "Crypto", "inline": true},
-                        {"name": "Branch", "value": "${{ github.ref_name }}", "inline": true},
-                        {"name": "Health", "value": "${{ steps.health-checks.outputs.healthy == 'true' && '✅ Healthy' || '⚠️ Check Required' }}", "inline": true}
+                        {"name": "Mode", "value": "${{ env.MODE }}", "inline": true},
+                        {"name": "Action", "value": "${{ env.ACTION }}", "inline": true},
+                        {"name": "Triggered By", "value": "${{ github.actor }}", "inline": true}
                       ]
-
-    # ==========================================================================
-    # SUMMARY
-    # ==========================================================================
-    summary:
-        name: 📋 Summary
-        runs-on: ubuntu-latest
-        needs: [dns-update, deploy]
-        if: always()
-        steps:
-            - name: 📋 Write summary
-              run: |
-                  {
-                    echo "## 👑 Crypto Pipeline"
-                    echo ""
-                    echo "| Job | Result |"
-                    echo "|---|---|"
-                    echo "| DNS cutover | ${{ needs.dns-update.result }} |"
-                    echo "| Deploy | ${{ needs.deploy.result }} |"
-                  } >> "$GITHUB_STEP_SUMMARY"

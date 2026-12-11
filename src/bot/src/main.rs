@@ -292,6 +292,12 @@ async fn run(mode: Mode, looping: bool) -> anyhow::Result<()> {
         Mode::Live => Some(live::LiveKraken::from_env()?),
         _ => None,
     };
+    // Registered before the first cycle, so a stop that lands mid-cycle
+    // (`docker stop`, every redeploy) lets that cycle finish and save its
+    // state. The default action would end the process wherever it was:
+    // possibly after Kraken accepted an order and before `pending_orders`
+    // recorded it, leaving an order the next run knows nothing about.
+    let mut stop = StopSignal::new()?;
     info!(?mode, looping, "starting bot");
     let mut announced = false;
     loop {
@@ -301,9 +307,41 @@ async fn run(mode: Mode, looping: bool) -> anyhow::Result<()> {
         if !looping {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(60)) => {}
+            sig = stop.recv() => {
+                info!("{sig}: stopping between cycles (state saved)");
+                break;
+            }
+        }
     }
     Ok(())
+}
+
+/// SIGTERM (`docker stop`) and SIGINT (Ctrl-C), handled by the loop instead
+/// of ending the process.
+struct StopSignal {
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+}
+
+impl StopSignal {
+    fn new() -> anyhow::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            int: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    /// The next stop signal. Cancel safe: a signal that arrives while this
+    /// is not being awaited (mid-cycle) is still returned by the next call.
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.term.recv() => "SIGTERM",
+            _ = self.int.recv() => "SIGINT",
+        }
+    }
 }
 
 /// One wake of the 60s loop: settle whatever orders are outstanding, then —
@@ -362,7 +400,12 @@ async fn one_cycle(
                 }
                 Some(alloc::Wallet::from_balances(&b))
             }
-            Err(_) => None,
+            Err(e) => {
+                // Usually the key: wrong, missing a permission, or called
+                // from an IP its whitelist does not allow.
+                warn!("Kraken balance read failed ({e:#}) — no wallet this cycle");
+                None
+            }
         },
         _ => None,
     };

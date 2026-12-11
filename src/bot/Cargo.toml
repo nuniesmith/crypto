@@ -6,10 +6,11 @@ description = "Live Kraken bot — exchange-apiws + indicators-ta + rustrade"
 publish = false
 
 [dependencies]
-# Published crates (nuniesmith), from crates.io. Path overrides go in [patch] for local work.
-exchange-apiws = { path = "../../../crates/exchange-apiws", default-features = false, features = ["kraken"] }
-indicators-ta = { path = "../../../crates/indicators-ta" }
-rustrade-framework = { path = "../../../crates/rustrade/crates/rustrade" }
+# The nuniesmith crates are not on crates.io. They are vendored from the fks
+# monorepo into this repo's top-level crates/ (see crates/README.md).
+exchange-apiws = { path = "../../crates/exchange-apiws", default-features = false, features = ["kraken"] }
+indicators-ta = { path = "../../crates/indicators-ta" }
+rustrade-framework = { path = "../../crates/rustrade/crates/rustrade" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "process", "net"] }
 serde = { version = "1", features = ["derive"] }

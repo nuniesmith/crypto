@@ -968,7 +968,7 @@ else
     printf "      Query Closed Orders & Trades, Query Ledger Entries, Create & Modify Orders,\n"
     printf "      Cancel & Close Orders. Never Withdraw. IP whitelist: ${CYAN}%s${NC}\n" "$PUBLIC_IPV4_NOTE"
     printf "   ${YELLOW}CRYPTO_DISCORD_WEBHOOK_URL${NC} (optional) the bot's Discord reports\n"
-    printf "   ${YELLOW}DISCORD_WEBHOOK_ACTIONS${NC} (optional) deploy notifications\n\n"
+    printf "   ${YELLOW}DISCORD_WEBHOOK_URL${NC} (optional) deploy notifications\n\n"
 
     printf "${BOLD}4. And this variable (Variables tab, same page):${NC}\n\n"
     printf "   ${YELLOW}CRYPTO_BOT_MODE${NC}  dry-run until the old bot is stopped and its state imported, then live\n\n"

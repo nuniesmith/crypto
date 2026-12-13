@@ -25,7 +25,7 @@ described in [src/README.md](src/README.md). The live runbook is
 1. A push to `main` runs [`ci-cd.yml`](.github/workflows/ci-cd.yml). Changes to Markdown or docs alone do not.
 2. **Test:** rustfmt, clippy, the bot's tests, shellcheck and the compose file. Pull requests stop here.
 3. **Deploy:**
-   1. The runner joins the tailnet and SSHes to princess as `PROD_SSH_USER`.
+   1. The runner joins the tailnet and SSHes to princess as `SSH_USER`.
    2. It pushes the commit straight into `~/crypto`, so princess needs no GitHub access.
    3. It runs [`scripts/deploy.sh`](scripts/deploy.sh) there, which:
       - writes `~/crypto/.env` (mode 600) from the repo's secrets and variables;
@@ -92,14 +92,14 @@ Settings → Secrets and variables → Actions, or with `gh` from your machine:
 
 | Name | Kind | Value |
 |---|---|---|
-| `PROD_TAILSCALE_IP` | secret | princess's tailnet IPv4 |
-| `PROD_SSH_KEY` | secret | the deploy user's private key, the whole file |
-| `PROD_SSH_USER` | variable or secret | the deploy user (default `actions`) |
-| `PROD_SSH_PORT` | variable or secret | sshd's port (default 22) |
+| `PRINCESS_TAILSCALE_IP` | secret | princess's tailnet IPv4 |
+| `SSH_KEY` | secret | the deploy user's private key, the whole file |
+| `SSH_USER` | variable or secret | the deploy user (default `actions`) |
+| `SSH_PORT` | variable or secret | sshd's port (default 22) |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_SECRET` | secret | the Tailscale OAuth client your other deploy repos use (`tag:ci`) |
 | `KRAKEN_API_KEY`, `KRAKEN_API_SECRET` | secret | princess's own Kraken key (below) |
 | `CRYPTO_DISCORD_WEBHOOK_URL` | secret, optional | the bot's Discord reports: add it at the cutover |
-| `DISCORD_WEBHOOK_ACTIONS` | secret, optional | deploy notifications |
+| `DISCORD_WEBHOOK_URL` | secret, optional | deploy notifications |
 | `CRYPTO_BOT_MODE` | variable | `dry-run` until the cutover, then `live` |
 | `CRYPTO_BOT_ALLOW_FRESH_LIVE` | variable, normally unset | `1` only to start live without an imported state |
 | `RUST_LOG` | variable, optional | default `info` |

@@ -3,18 +3,17 @@ name: 🪙 Crypto Bot CI/CD
 # test   — every push and pull request: rustfmt, clippy -D warnings, the
 #          bot's tests, regime-replay, shellcheck, the compose file.
 # deploy — main only (push, or Run workflow): join the tailnet, push this
-#          commit into ~/crypto on princess over SSH as PROD_SSH_USER, then
+#          commit into ~/crypto on princess over SSH as SSH_USER, then
 #          scripts/deploy.sh there compiles the bot into a new image and
 #          restarts the container. A failed build leaves the running bot alone.
 #
-# Secrets (Settings → Secrets and variables → Actions; scripts/generate-secrets.sh
-# prints the PROD_* ones):
-#   PROD_TAILSCALE_IP, PROD_SSH_KEY, PROD_SSH_USER, PROD_SSH_PORT (default 22;
+# Secrets (Settings → Secrets and variables → Actions):
+#   PRINCESS_TAILSCALE_IP, SSH_KEY, SSH_USER, SSH_PORT (default 22;
 #     user and port may be variables instead)
 #   TAILSCALE_OAUTH_CLIENT_ID, TAILSCALE_OAUTH_SECRET
 #   KRAKEN_API_KEY, KRAKEN_API_SECRET   (required for live)
 #   CRYPTO_DISCORD_WEBHOOK_URL          (optional: the bot's own reports)
-#   DISCORD_WEBHOOK_ACTIONS             (optional: deploy notifications)
+#   DISCORD_WEBHOOK_URL             (optional: deploy notifications)
 # Variables:
 #   CRYPTO_BOT_MODE             dry-run (default) | live | paper
 #   CRYPTO_BOT_ALLOW_FRESH_LIVE 1 lets live start without a live state (README: Cutover)
@@ -126,7 +125,7 @@ jobs:
         env:
             ACTION: ${{ inputs.action || 'deploy' }}
             MODE: ${{ vars.CRYPTO_BOT_MODE || 'dry-run' }}
-            HAS_ACTIONS_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_ACTIONS != '' }}
+            HAS_ACTIONS_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL != '' }}
         steps:
             - name: 📥 Checkout
               uses: actions/checkout@v4
@@ -140,17 +139,17 @@ jobs:
               env:
                   TAILSCALE_OAUTH_CLIENT_ID: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
                   TAILSCALE_OAUTH_SECRET: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
-                  PROD_TAILSCALE_IP: ${{ secrets.PROD_TAILSCALE_IP }}
-                  PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+                  PRINCESS_TAILSCALE_IP: ${{ secrets.PRINCESS_TAILSCALE_IP }}
+                  SSH_KEY: ${{ secrets.SSH_KEY }}
                   KRAKEN_API_KEY: ${{ secrets.KRAKEN_API_KEY }}
                   KRAKEN_API_SECRET: ${{ secrets.KRAKEN_API_SECRET }}
               run: |
                   missing=""
-                  for name in TAILSCALE_OAUTH_CLIENT_ID TAILSCALE_OAUTH_SECRET PROD_TAILSCALE_IP PROD_SSH_KEY; do
+                  for name in TAILSCALE_OAUTH_CLIENT_ID TAILSCALE_OAUTH_SECRET PRINCESS_TAILSCALE_IP SSH_KEY; do
                       [ -n "${!name}" ] || missing="$missing $name"
                   done
                   if [ -n "$missing" ]; then
-                      echo "::error::Missing secrets:$missing (scripts/generate-secrets.sh on princess prints the PROD_* ones)"
+                      echo "::error::Missing secrets:$missing"
                       exit 1
                   fi
                   case "$MODE" in
@@ -172,8 +171,8 @@ jobs:
               with:
                   oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
                   oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
-                  target-ip: ${{ secrets.PROD_TAILSCALE_IP }}
-                  target-ssh-port: ${{ vars.PROD_SSH_PORT || secrets.PROD_SSH_PORT || '22' }}
+                  target-ip: ${{ secrets.PRINCESS_TAILSCALE_IP }}
+                  target-ssh-port: ${{ vars.SSH_PORT || secrets.SSH_PORT || '22' }}
 
             - name: ❌ Fail if Tailscale not connected
               if: steps.tailscale.outputs.connected != 'true'
@@ -183,13 +182,13 @@ jobs:
 
             - name: 🔑 SSH to princess
               env:
-                  SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
-                  SSH_HOST: ${{ secrets.PROD_TAILSCALE_IP }}
+                  SSH_KEY: ${{ secrets.SSH_KEY }}
+                  SSH_HOST: ${{ secrets.PRINCESS_TAILSCALE_IP }}
                   # User and port may be variables instead of secrets: GitHub
                   # hides a secret's value everywhere in the log, so a user
                   # named crypto would turn every "crypto" into ***.
-                  SSH_PORT: ${{ vars.PROD_SSH_PORT || secrets.PROD_SSH_PORT || '22' }}
-                  SSH_USER: ${{ vars.PROD_SSH_USER || secrets.PROD_SSH_USER || 'actions' }}
+                  SSH_PORT: ${{ vars.SSH_PORT || secrets.SSH_PORT || '22' }}
+                  SSH_USER: ${{ vars.SSH_USER || secrets.SSH_USER || 'actions' }}
               run: |
                   install -d -m 700 ~/.ssh
                   printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
@@ -297,7 +296,7 @@ jobs:
               uses: nuniesmith/actions/.github/actions/discord-notify@main
               continue-on-error: true
               with:
-                  webhook-url: ${{ secrets.DISCORD_WEBHOOK_ACTIONS }}
+                  webhook-url: ${{ secrets.DISCORD_WEBHOOK_URL }}
                   title: "${{ job.status == 'success' && format('🪙 crypto-bot {0}: done', env.ACTION) || format('❌ crypto-bot {0} failed', env.ACTION) }}"
                   description: "${{ job.status == 'success' && format('princess is running {0} in {1} mode.', github.sha, env.MODE) || 'See the workflow log. A failed build changes nothing on princess; after a failed healthcheck, Run workflow with rollback returns to the last image that passed.' }}"
                   status: ${{ job.status == 'success' && 'success' || 'failure' }}

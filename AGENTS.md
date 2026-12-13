@@ -16,7 +16,7 @@ Read the shared agent context first: `soul.md` and `memory.md` (especially §4) 
 
 - **princess**: container `crypto-bot` in compose project `crypto`, built on the
   box from the deploy user's checkout `~/crypto`. The deploy user is
-  `PROD_SSH_USER` (a repo variable or secret). State lives in
+  `SSH_USER` (a repo variable or secret). State lives in
   `~/crypto-data/paper/` (`state.json`, `journal.jsonl`, `balances.json`).
   Every deploy rewrites `~/crypto/.env`.
 - The repo variable `CRYPTO_BOT_MODE` sets the mode:

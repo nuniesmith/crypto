@@ -12,8 +12,8 @@ name: 🪙 Crypto Bot CI/CD
 #     user and port may be variables instead)
 #   TAILSCALE_OAUTH_CLIENT_ID, TAILSCALE_OAUTH_SECRET
 #   KRAKEN_API_KEY, KRAKEN_API_SECRET   (required for live)
-#   CRYPTO_DISCORD_WEBHOOK_URL          (optional: the bot's own reports)
-#   DISCORD_WEBHOOK_URL             (optional: deploy notifications)
+#   CRYPTO_DISCORD_WEBHOOK_URL      (required for live deploys)
+#   DISCORD_WEBHOOK_URL             (CI and deploy notifications)
 # Variables:
 #   CRYPTO_BOT_MODE             dry-run (default) | live | paper
 #   CRYPTO_BOT_ALLOW_FRESH_LIVE 1 lets live start without a live state (README: Cutover)
@@ -125,7 +125,6 @@ jobs:
         env:
             ACTION: ${{ inputs.action || 'deploy' }}
             MODE: ${{ vars.CRYPTO_BOT_MODE || 'dry-run' }}
-            HAS_ACTIONS_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL != '' }}
         steps:
             - name: 📥 Checkout
               uses: actions/checkout@v4
@@ -164,6 +163,19 @@ jobs:
                       echo "::warning::No Kraken key: the bot runs $MODE without reading the wallet"
                   fi
                   echo "action=$ACTION mode=$MODE"
+
+            - name: Verify bot Discord delivery before live deploy
+              if: env.ACTION == 'deploy' && env.MODE == 'live'
+              env:
+                  WEBHOOK: ${{ secrets.CRYPTO_DISCORD_WEBHOOK_URL }}
+              run: |
+                  if [[ "$WEBHOOK" != https://discord.com/api/webhooks/*/* ]]; then
+                      echo '::error::Set CRYPTO_DISCORD_WEBHOOK_URL to the Discord bot webhook before deploying live.'
+                      exit 1
+                  fi
+                  curl --silent --fail --max-time 15 --output /dev/null \
+                      --json '{"content":"Crypto bot: live deployment preflight. Checking notification delivery before restart."}' \
+                      "$WEBHOOK" || { echo '::error::Bot Discord delivery failed. Deployment stopped.'; exit 1; }
 
             - name: 🔌 Connect to Tailscale
               id: tailscale
@@ -291,19 +303,34 @@ jobs:
                       echo "Logs: \`ssh princess 'cd ~/crypto && docker compose logs -f crypto-bot'\`"
                   } >> "$GITHUB_STEP_SUMMARY"
 
+    notify:
+        needs: [test, deploy]
+        if: >-
+            ${{ !cancelled() && (github.ref == 'refs/heads/main' ||
+            (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        env:
+            ACTION: ${{ github.event_name == 'pull_request' && 'PR tests' || inputs.action || 'deploy' }}
+            RESULT: ${{ needs.test.result == 'failure' && 'tests failed' || github.event_name == 'pull_request' && needs.test.result || needs.deploy.result }}
+        steps:
             - name: 📣 Discord
-              if: always() && env.HAS_ACTIONS_WEBHOOK == 'true'
+              id: discord
               uses: nuniesmith/actions/.github/actions/discord-notify@main
-              continue-on-error: true
               with:
                   webhook-url: ${{ secrets.DISCORD_WEBHOOK_URL }}
-                  title: "${{ job.status == 'success' && format('🪙 crypto-bot {0}: done', env.ACTION) || format('❌ crypto-bot {0} failed', env.ACTION) }}"
-                  description: "${{ job.status == 'success' && format('princess is running {0} in {1} mode.', github.sha, env.MODE) || 'See the workflow log. A failed build changes nothing on princess; after a failed healthcheck, Run workflow with rollback returns to the last image that passed.' }}"
-                  status: ${{ job.status == 'success' && 'success' || 'failure' }}
+                  title: "Crypto bot · ${{ env.ACTION }}: ${{ env.RESULT }}"
+                  description: "Tests: ${{ needs.test.result }}. Princess: ${{ needs.deploy.result }}. [View run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+                  status: ${{ env.RESULT == 'success' && 'success' || 'failure' }}
                   include-repo-info: "true"
                   fields: |
                       [
-                        {"name": "Mode", "value": "${{ env.MODE }}", "inline": true},
+                        {"name": "Configured mode", "value": "${{ vars.CRYPTO_BOT_MODE || 'dry-run' }}", "inline": true},
                         {"name": "Action", "value": "${{ env.ACTION }}", "inline": true},
                         {"name": "Triggered By", "value": "${{ github.actor }}", "inline": true}
                       ]
+            - name: Check Discord delivery
+              if: steps.discord.outputs.sent != 'true'
+              run: |
+                  echo '::error::Actions notification failed. Check DISCORD_WEBHOOK_URL and the separate deploy result.'
+                  exit 1

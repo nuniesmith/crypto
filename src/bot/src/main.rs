@@ -76,6 +76,7 @@ Usage:
   crypto-bot paper --loop       repeat every 60s
   crypto-bot status             print account / books
   crypto-bot report             send a Discord snapshot now (needs CRYPTO_DISCORD_WEBHOOK_URL)
+  crypto-bot discord-test       test Discord delivery without contacting Kraken
   crypto-bot live --dry-run     preview: real wallet read, no orders placed
   crypto-bot live --confirm I_UNDERSTAND_REAL_MONEY
                                 real Kraken post-only orders (KRAKEN_API_KEY/SECRET)
@@ -129,6 +130,13 @@ async fn main() -> anyhow::Result<()> {
         "paper" => run(Mode::Paper, args.iter().any(|a| a == "--loop")).await,
         "status" => status_cmd().await,
         "report" => report_cmd().await,
+        "discord-test" => {
+            discord::send_embed(&serde_json::json!({
+                "title": "Crypto bot · webhook test",
+                "description": "Discord delivery check only. No Kraken request or order."
+            }))
+            .await
+        }
         "forward" => forward_cmd(&args).await,
         "live" => {
             if dry {
@@ -477,6 +485,9 @@ async fn one_cycle(
             "events": events,
             "kraken_usd": account.as_ref().map(|a| a.total_usd),
         }))?;
+        if matches!(mode, Mode::Live) {
+            discord::activity(&events).await;
+        }
         if let Some(a) = &account {
             a.print();
         }
@@ -1551,15 +1562,25 @@ async fn place_rebalance(
         )
         .await
     {
-        Ok(txid) => Some(paper::PendingOrder {
-            txid,
-            pair: r.pair.to_string(),
-            side: r.side,
-            placed_at: now,
-            book: Some(tag),
-            qty: r.qty,
-        }),
+        Ok(txid) => {
+            events.push(format!(
+                "Submitted {side_s} {} vol={vol} px={px} [{tag}] order={txid}",
+                r.pair
+            ));
+            Some(paper::PendingOrder {
+                txid,
+                pair: r.pair.to_string(),
+                side: r.side,
+                placed_at: now,
+                book: Some(tag),
+                qty: r.qty,
+            })
+        }
         Err(e) => {
+            events.push(format!(
+                "Submission unconfirmed: {side_s} {} [{tag}] cid={cid}",
+                r.pair
+            ));
             warn!("live order failed: {e:#}");
             None
         }

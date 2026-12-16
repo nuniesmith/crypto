@@ -98,8 +98,8 @@ Settings → Secrets and variables → Actions, or with `gh` from your machine:
 | `SSH_PORT` | variable or secret | sshd's port (default 22) |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_SECRET` | secret | the Tailscale OAuth client your other deploy repos use (`tag:ci`) |
 | `KRAKEN_API_KEY`, `KRAKEN_API_SECRET` | secret | princess's own Kraken key (below) |
-| `CRYPTO_DISCORD_WEBHOOK_URL` | secret, optional | the bot's Discord reports: add it at the cutover |
-| `DISCORD_WEBHOOK_URL` | secret, optional | deploy notifications |
+| `CRYPTO_DISCORD_WEBHOOK_URL` | secret, required for live deploys | private bot reports and live activity, including order IDs and amounts |
+| `DISCORD_WEBHOOK_URL` | secret | CI, deployment and rollback results. A delivery failure fails the notification job only. |
 | `CRYPTO_BOT_MODE` | variable | `dry-run` until the cutover, then `live` |
 | `CRYPTO_BOT_ALLOW_FRESH_LIVE` | variable, normally unset | `1` only to start live without an imported state |
 | `RUST_LOG` | variable, optional | default `info` |
@@ -175,7 +175,8 @@ state, so it keeps the deposit baseline, the ledger and the P&L history.
 
       That shows `"mode": "live"`. It should also show `"policy_version": 4`: a 2 or 3 means the first live tick moves the account to policy v4 and sells LINK, XRP and INJ.
    4. The files must belong to the deploy user. If you extracted them with sudo: `sudo chown -R <deploy user>: ~/crypto-data`.
-4. **Go live.** Set the `CRYPTO_BOT_MODE` variable to `live`, and add `CRYPTO_DISCORD_WEBHOOK_URL` if you want the reports. Then Run workflow.
+4. **Go live.** Set `CRYPTO_BOT_MODE` to `live` and add `CRYPTO_DISCORD_WEBHOOK_URL` (copy the standard `https://discord.com/api/webhooks/…` URL). Then Run workflow. Live deploys send a test message before connecting to princess. Failed delivery stops deployment. Rollbacks skip this check.
+   Use `crypto-bot discord-test` to check delivery from the bot environment without calling Kraken. The live loop sends a summary after saving each active cycle. Submissions and confirmed fills are separate. If delivery fails, check the journal: the bot logs the failure and does not replay the message.
    - The live guard accepts the imported state.
    - The healthcheck passes once the bot has read the balance.
    - Watch the startup report and the first work tick in the log.

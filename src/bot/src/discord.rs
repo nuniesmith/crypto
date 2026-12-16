@@ -28,16 +28,24 @@ pub async fn send_embed(embed: &serde_json::Value) -> anyhow::Result<()> {
     let Some(url) = webhook_url() else {
         anyhow::bail!("CRYPTO_DISCORD_WEBHOOK_URL is not set");
     };
+    post_embed(&url, embed).await
+}
+
+async fn post_embed(url: &str, embed: &serde_json::Value) -> anyhow::Result<()> {
     exchange_apiws::ensure_crypto_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
     let body = serde_json::json!({ "embeds": [embed] });
-    let resp = client.post(&url).json(&body).send().await?;
+    let resp = client
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     let status = resp.status();
     if !status.is_success() {
-        let t = resp.text().await.unwrap_or_default();
-        anyhow::bail!("discord webhook {status}: {t}");
+        anyhow::bail!("discord webhook {status}");
     }
     Ok(())
 }
@@ -45,10 +53,55 @@ pub async fn send_embed(embed: &serde_json::Value) -> anyhow::Result<()> {
 /// The red the reports already use for an all-bear wallet.
 const ALERT_RED: u32 = 0xED4245;
 
+fn activity_lines(events: &[String]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| {
+            if e.starts_with("LEDGER buy ") || e.starts_with("LEDGER sell ") {
+                return Some(format!("Fill: {}", &e[7..]));
+            }
+            // Skip order intentions, daily history and alerts already sent separately.
+            ([
+                "LEDGER ",
+                "Submitted ",
+                "Submission unconfirmed:",
+                "CANCEL ",
+                "regime ",
+                "deposit investing complete",
+                "POLICY ",
+            ]
+            .iter()
+            .any(|prefix| e.starts_with(prefix))
+                || e.contains("never filled")
+                || e.contains("PARTIAL fill"))
+            .then(|| e.clone())
+        })
+        .collect()
+}
+
+pub async fn activity(events: &[String]) {
+    let mut description = String::new();
+    for line in activity_lines(events) {
+        if description.len() + line.len() > 4000 {
+            description.push_str("More events in the bot journal.");
+            break;
+        }
+        description.push_str(&line);
+        description.push('\n');
+    }
+    if !description.is_empty() {
+        notify("Kraken · live activity", &description, 0x3498DB).await;
+    }
+}
+
 /// A short red message for something a human has to look at: the trading
 /// loop died, or the account traded without this bot. Never fails the
 /// caller; an alert that cannot be delivered is logged and the work goes on.
 pub async fn alert(title: &str, description: &str) {
+    notify(title, description, ALERT_RED).await;
+}
+
+async fn notify(title: &str, description: &str, color: u32) {
     if webhook_url().is_none() {
         warn!("discord alert not sent (no webhook): {title}");
         return;
@@ -56,7 +109,7 @@ pub async fn alert(title: &str, description: &str) {
     let embed = serde_json::json!({
         "title": title,
         "description": description,
-        "color": ALERT_RED,
+        "color": color,
         "timestamp": Utc::now().to_rfc3339(),
     });
     match send_embed(&embed).await {
@@ -451,6 +504,61 @@ mod tests {
     use crate::live::value_balances;
     use crate::paper::{FlowRecord, PendingOrder};
     use crate::regime::Reading;
+
+    #[tokio::test]
+    async fn webhook_accepts_no_content_and_redacts_failures() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        for status in [StatusCode::NO_CONTENT, StatusCode::TOO_MANY_REQUESTS] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/private-token", listener.local_addr().unwrap());
+            let app = Router::new().route(
+                "/private-token",
+                post(move |Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["embeds"][0]["title"], "activity");
+                    (status, "private-token")
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let result = post_embed(&url, &serde_json::json!({"title":"activity"})).await;
+            server.abort();
+            if status == 204 {
+                result.unwrap();
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains("429") && !error.contains("private-token"));
+            }
+        }
+    }
+
+    #[test]
+    fn activity_separates_submission_from_execution_and_skips_duplicate_alerts() {
+        let events = [
+            "HISTORY today",
+            "REFUSED buy",
+            "FOREIGN TRADE t",
+            "KRAKEN PLACE buy",
+            "regime BTC bull",
+            "LEDGER deposit USD",
+            "Submitted buy BTC [rebalance:]",
+            "LEDGER buy BTC 1",
+            "BTC PARTIAL fill",
+            "CANCEL stale sell",
+            "Submission unconfirmed: sell ETH",
+        ]
+        .map(String::from);
+        assert_eq!(
+            activity_lines(&events),
+            [
+                "regime BTC bull",
+                "LEDGER deposit USD",
+                "Submitted buy BTC [rebalance:]",
+                "Fill: buy BTC 1",
+                "BTC PARTIAL fill",
+                "CANCEL stale sell",
+                "Submission unconfirmed: sell ETH"
+            ]
+        );
+    }
 
     fn live_state() -> State {
         let mut s = State::default_paper();

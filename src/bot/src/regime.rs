@@ -1,5 +1,7 @@
 //! The trend rule run on every coin since 2026-10-05: hold each coin, and
-//! keep only half of it while the coin is in a bear regime.
+//! keep only a smaller core of it while the coin is in a bear regime. The
+//! core was half of every coin until policy v5 (2026-12-23) gave each coin
+//! its own bear weight (`alloc::BEAR_BTC` and friends).
 //!
 //! Through 2026-10-04 this ran ETH and SOL only, inside a BTC-hold-plus-
 //! trade-sleeve policy. The operator then asked for ONE account targeting
@@ -31,8 +33,8 @@
 pub const SMA_DAYS: usize = 200;
 /// The buffer either side of the average: crossing it is what flips the state.
 pub const BAND: f64 = 0.05;
-/// The share of each coin's sleeve held in a bear regime, the core that is
-/// never sold.
+/// The share of each coin's sleeve the frozen forward test (`forward.rs`)
+/// holds in a bear regime. Live sizing uses `alloc::effective_weight`.
 pub const CORE: f64 = 0.50;
 /// The coins this rule runs: every coin the account targets.
 ///
@@ -99,7 +101,7 @@ pub fn series(closes: &[f64]) -> Vec<Option<Reading>> {
         .collect()
 }
 
-/// The share of a coin's sleeve to hold in this regime.
+/// The share of a coin's sleeve the frozen forward test holds in this regime.
 pub fn exposure(bull: bool) -> f64 {
     if bull {
         1.0

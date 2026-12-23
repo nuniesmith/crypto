@@ -1,7 +1,7 @@
 # crypto — a long-term Kraken bot in Rust
 
 One Kraken spot account, held for the long term: three coins and cash at fixed
-target weights, each coin halved while it is in a bear market and restored when
+target weights, each coin cut to a smaller core in a bear market and restored when
 the bull returns. It trades a handful of times a year: on a regime flip, to
 invest a deposit, or when told to. Everything here is Rust; the Python research
 that chose the policy is archived ([docs/research-code.md](docs/research-code.md)).
@@ -21,20 +21,23 @@ the FKS-managed `fks-bot-crypto-regime` on oryx. Never run both live.
 
 ## The policy (`bot/src/alloc.rs`, `bot/src/regime.rs`)
 
-Policy v4 (2026-12-02):
+Policy v5 (2026-12-23):
 
-| BTC | ETH | SOL | LINK | XRP | INJ | Cash |
-|---|---|---|---|---|---|---|
-| 44% | 22% | 12% | 0% | 0% | 0% | 22% |
+| Regime | BTC | ETH | SOL | LINK | XRP | INJ | Cash |
+|---|---|---|---|---|---|---|---|
+| Bull | 44% | 22% | 12% | 0% | 0% | 0% | 22% |
+| Bear | 28% | 5% | 6% | 0% | 0% | 0% | 61% |
 
-Those are the bull-market targets, as shares of the account's **total** value.
+Those are shares of the account's **total** value. Each coin follows its own
+regime, so the two rows can mix. v5 moved 6 points of the bear core from ETH to
+BTC; v4 halved every coin (BTC 22 / ETH 11 / SOL 6).
 LINK, XRP and INJ stay in the code at 0%: the basket study found the
 hindsight-picked satellites lost under rules you could have followed at the time.
 
 - **Trend rule.** A coin turns bear when its daily close falls more than 5%
   below its 200-day average, and bull when it rises more than 5% above. Inside
-  that band the regime holds. In a bear a coin targets half its weight; cash
-  takes the rest (22% with every coin bull, up to 61% with all three bear).
+  that band the regime holds. In a bear a coin targets its bear weight; cash
+  takes the rest.
 - **No drift rebalancing.** A coin's holding changes only when its own regime
   flips, when a deposit is invested, on a move onto a new policy, or on the
   `rebalance` command. The research found that rebalancing on drift added about

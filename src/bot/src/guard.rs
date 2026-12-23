@@ -132,8 +132,8 @@ mod tests {
                 total: 1000.0
             })
         );
-        // BTC grown to 80% of the account, sold down to its 22% core.
-        assert_eq!(check(-1, 580.0, 1000.0, 0.0), Ok(()));
+        // BTC grown to 80% of the account, sold down to its 28% core.
+        assert_eq!(check(-1, 520.0, 1000.0, 0.0), Ok(()));
     }
 
     #[test]

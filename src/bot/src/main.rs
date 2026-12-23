@@ -97,9 +97,9 @@ Default is paper. Live and rebalance refuse to run without the exact confirm
 string. Discord: set CRYPTO_DISCORD_WEBHOOK_URL for daily (15:00 UTC), weekly (Mon),
 monthly (1st).
 
-Policy (alloc.rs): one account, base weights BTC 44% / ETH 22% / SOL 12% /
-LINK, XRP, INJ 5% each / cash 7% of the TOTAL. The daily regime rule
-(regime.rs) halves a coin's weight in a bear; cash takes the rest. A coin
+Policy (alloc.rs): one account, weights of the TOTAL. Bull: BTC 44% / ETH 22%
+/ SOL 12%. Bear: BTC 28% / ETH 5% / SOL 6%. The daily regime rule (regime.rs)
+picks each coin's weight; cash takes the rest. A coin
 trades only on its own regime flip, a move onto a new policy, a deposit being
 invested, or `rebalance` — never on ordinary drift.
 "
@@ -594,19 +594,31 @@ fn maybe_run_policy_migration(
     now: i64,
     events: &mut Vec<String>,
 ) {
-    if state.policy_version >= 4 {
+    if state.policy_version >= 5 {
         return;
     }
     if state.policy_version >= 2 {
-        // v2/v3 -> v4: remove the satellite targets, leaving BTC/ETH/SOL unchanged.
-        // `regime_applied` only tracks the bull/bear flag, not the target %, so it is
-        // stale — clear it so every pair is re-sized to its new effective target.
+        // `regime_applied` only tracks the bull/bear flag, not the target %, so a
+        // changed target leaves it stale: clear it and the pair is re-sized.
         let had = state.regime_applied.len();
-        state.regime_applied.clear();
-        state.policy_version = 4;
+        if state.policy_version >= 4 {
+            // v4 -> v5 changed only BTC's and ETH's bear targets. Any other pair
+            // keeps its flag: clearing it would trade on ordinary drift.
+            state
+                .regime_applied
+                .retain(|pair, bull| *bull || !matches!(pair.as_str(), "XBTUSD" | "ETHUSD"));
+        } else {
+            // v2/v3 also still hold satellite targets, so size every pair.
+            state.regime_applied.clear();
+        }
+        state.policy_version = 5;
         let msg = format!(
-            "POLICY move to v4: satellites -> 0% (BTC 44/ETH 22/SOL 12/cash 22 all-bull) — \
-             cleared {had} previously-applied pair(s) so every coin is sized to its new target"
+            "POLICY move to v5: bear targets BTC {:.0}%/ETH {:.0}%/SOL {:.0}% — \
+             cleared {} of {had} previously-applied pair(s) to size to their new targets",
+            alloc::BEAR_BTC * 100.0,
+            alloc::BEAR_ETH * 100.0,
+            alloc::BEAR_SOL * 100.0,
+            had - state.regime_applied.len(),
         );
         info!("{msg}");
         events.push(msg);
@@ -1900,17 +1912,17 @@ mod work_tick_tests {
             "migration must set the ledger baseline to NOW"
         );
 
-        // A second run (the very next tick) takes v2 -> v4 directly.
+        // A second run (the very next tick) takes v2 -> v5 directly.
         let mut again = Vec::new();
         maybe_run_policy_migration(&mut s, &w, m, now + 3600, &mut again);
-        assert_eq!(s.policy_version, 4);
+        assert_eq!(s.policy_version, 5);
         assert!(s.regime_applied.is_empty());
-        assert!(again.iter().any(|e| e.contains("POLICY move to v4")));
+        assert!(again.iter().any(|e| e.contains("POLICY move to v5")));
         // A third run does nothing: fully idempotent from here.
         let mut third = Vec::new();
         maybe_run_policy_migration(&mut s, &w, m, now + 7200, &mut third);
         assert!(third.is_empty());
-        assert_eq!(s.policy_version, 4);
+        assert_eq!(s.policy_version, 5);
         assert_eq!(
             s.last_ledger_time, now as f64,
             "later runs must not move the baseline again"
@@ -1918,7 +1930,7 @@ mod work_tick_tests {
     }
 
     #[test]
-    fn v3_moves_to_v4_once_without_recounting_deposits_or_adopting_holdings() {
+    fn v3_moves_to_v5_once_without_recounting_deposits_or_adopting_holdings() {
         let mut s = paper::State::default_paper();
         s.policy_version = 3;
         s.last_ledger_time = 123.0;
@@ -1932,7 +1944,7 @@ mod work_tick_tests {
         };
         let mut events = Vec::new();
         maybe_run_policy_migration(&mut s, &w, marks(), 456, &mut events);
-        assert_eq!(s.policy_version, 4);
+        assert_eq!(s.policy_version, 5);
         assert!(s.regime_applied.is_empty());
         assert_eq!(s.regime_bull.len(), 6);
         assert_eq!(s.last_ledger_time, 123.0);
@@ -1942,6 +1954,35 @@ mod work_tick_tests {
         maybe_run_policy_migration(&mut s, &w, marks(), 789, &mut events);
         assert!(events.is_empty());
         assert_eq!(s.regime_applied.get("LINKUSD"), Some(&true));
+    }
+
+    #[test]
+    fn v4_to_v5_resizes_only_btc_and_eth_and_only_in_a_bear() {
+        let pending = |btc: bool, eth: bool| {
+            let mut s = paper::State::default_paper();
+            s.policy_version = 4;
+            s.last_ledger_time = 123.0;
+            for pair in regime::PAIRS {
+                let bull = match pair {
+                    "XBTUSD" => btc,
+                    "ETHUSD" => eth,
+                    _ => false,
+                };
+                s.regime_bull.insert(pair.into(), bull);
+                s.regime_applied.insert(pair.into(), bull);
+            }
+            let w = alloc::Wallet::default();
+            maybe_run_policy_migration(&mut s, &w, marks(), 456, &mut Vec::new());
+            assert_eq!(s.policy_version, 5);
+            assert_eq!(s.last_ledger_time, 123.0, "deposits are not re-scanned");
+            regime::PAIRS
+                .into_iter()
+                .filter(|p| !s.regime_applied.contains_key(*p))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pending(false, false), ["XBTUSD", "ETHUSD"]);
+        assert_eq!(pending(true, false), ["ETHUSD"]);
+        assert!(pending(true, true).is_empty(), "bull targets did not move");
     }
 
     #[test]
@@ -2932,7 +2973,7 @@ mod work_tick_tests {
 
     #[tokio::test]
     async fn btc_deposit_sells_only_excess_in_bull_and_bear_then_funds_buys() {
-        for (bull, target) in [(true, 440.0), (false, 220.0)] {
+        for (bull, target) in [(true, 440.0), (false, 280.0)] {
             let m = marks();
             let mut w = alloc::Wallet {
                 btc: 600.0 / m.btc,
@@ -3051,7 +3092,7 @@ mod work_tick_tests {
     #[tokio::test]
     async fn btc_underweight_core_and_subminimum_excess_clear_without_orders() {
         let m = marks();
-        for (bull, btc_usd) in [(true, 100.0), (false, 220.0), (true, 440.25), (true, 441.0)] {
+        for (bull, btc_usd) in [(true, 100.0), (false, 280.0), (true, 440.25), (true, 441.0)] {
             let w = alloc::Wallet {
                 btc: btc_usd / m.btc,
                 eth: (1000.0 - btc_usd) / m.eth,
@@ -3097,12 +3138,12 @@ mod work_tick_tests {
             &mut events,
         )
         .await;
-        // $380 of excess at the $85k valuation is 0.00447058 BTC, not
-        // $380 / the newer $80k ask (0.00475 BTC, which would sell the core).
+        // $320 of excess at the $85k valuation is 0.00376470 BTC, not
+        // $320 / the newer $80k ask (0.00400 BTC, which would sell the core).
         assert!(
             events
                 .iter()
-                .any(|e| e.contains("POST-ONLY sell XBTUSD vol=0.00447058 px=80000.0")),
+                .any(|e| e.contains("POST-ONLY sell XBTUSD vol=0.00376470 px=80000.0")),
             "{events:?}"
         );
     }

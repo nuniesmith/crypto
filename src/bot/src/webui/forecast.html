@@ -254,7 +254,7 @@
     });
     $("mixnote").textContent = pct(invested) + " invested, " + pct(s.cash_target_pct) + " cash" +
       (s === POLICY ? ": the bull-market targets." : ", as the bot targets it today.") +
-      " A coin in a bear regime targets half its share; the rest waits in cash.";
+      " A coin in a bear regime targets a smaller share; the rest waits in cash.";
   }
 
   // The account's value: live from Kraken, else the bot's last daily snapshot.

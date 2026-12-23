@@ -173,7 +173,7 @@ state, so it keeps the deposit baseline, the ledger and the P&L history.
       grep -o -E '"(mode|policy_version)": *("[^"]*"|[0-9]+)' ~/crypto-data/paper/state.json
       ```
 
-      That shows `"mode": "live"`. It should also show `"policy_version": 4`: a 2 or 3 means the first live tick moves the account to policy v4 and sells LINK, XRP and INJ.
+      That shows `"mode": "live"`. It should also show `"policy_version": 5`: a 4 means the first live tick re-sizes BTC and ETH if they are in a bear regime, and a 2 or 3 means it re-sizes every coin and sells LINK, XRP and INJ.
    4. The files must belong to the deploy user. If you extracted them with sudo: `sudo chown -R <deploy user>: ~/crypto-data`.
 4. **Go live.** Set `CRYPTO_BOT_MODE` to `live` and add `CRYPTO_DISCORD_WEBHOOK_URL` (copy the standard `https://discord.com/api/webhooks/…` URL). Then Run workflow. Live deploys send a test message before connecting to princess. Failed delivery stops deployment. Rollbacks skip this check.
    Use `crypto-bot discord-test` to check delivery from the bot environment without calling Kraken. The live loop sends a summary after saving each active cycle. Submissions and confirmed fills are separate. If delivery fails, check the journal: the bot logs the failure and does not replay the message.

@@ -83,7 +83,7 @@ pub struct HoldingStatus {
     pub value: f64,
     /// Share of the venue total, 0–1.
     pub weight: f64,
-    /// Effective target weight today, 0–1 (bear = half the base weight).
+    /// Effective target weight today, 0–1 (`alloc::effective_weight`).
     pub target_weight: f64,
 }
 
@@ -491,8 +491,8 @@ mod tests {
             .find(|h| h.asset == "ETH")
             .expect("ETH holding");
         assert!(
-            (eth.target_weight - 0.11).abs() < 1e-12,
-            "bear = half of the 0.22 base weight"
+            (eth.target_weight - 0.05).abs() < 1e-12,
+            "bear = ETH's own bear weight"
         );
         assert!(
             (venue.max_drift - (150.0 / 225.0 - 0.44)).abs() < 1e-9,
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn an_all_bear_account_halves_every_target_weight() {
+    fn an_all_bear_account_reports_each_coins_bear_weight() {
         let mut state = fixture_state();
         for pair in regime::PAIRS {
             state.regime_bull.insert(pair.to_string(), false);
@@ -513,13 +513,13 @@ mod tests {
             .iter()
             .find(|h| h.asset == "BTC")
             .expect("BTC holding");
-        assert!((btc.target_weight - 0.22).abs() < 1e-12, "half of 0.44");
+        assert!((btc.target_weight - 0.28).abs() < 1e-12);
         let eth = venue
             .holdings
             .iter()
             .find(|h| h.asset == "ETH")
             .expect("ETH holding");
-        assert!((eth.target_weight - 0.11).abs() < 1e-12, "half of 0.22");
+        assert!((eth.target_weight - 0.05).abs() < 1e-12);
     }
 
     #[test]

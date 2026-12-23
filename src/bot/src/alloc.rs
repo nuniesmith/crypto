@@ -1,8 +1,10 @@
 //! Whole-account policy, chosen by the operator on 2026-10-05.
 //!
-//! Policy v4 (2026-12-02): BTC 44%, ETH 22%, SOL 12%, satellites 0%.
-//! Cash is 22% all-bull / 61% all-bear. The 2026-10-16 basket study found
-//! the hindsight-selected satellites underperformed under followable rules.
+//! Policy v5 (2026-12-23): BTC 44%, ETH 22%, SOL 12% in a bull; BTC 28%,
+//! ETH 5%, SOL 6% in a bear. Cash is 22% all-bull / 61% all-bear, as in v4.
+//! v5 only moved 6 points of the bear core from ETH to BTC. Satellites have
+//! been 0% since v4 (2026-12-02): the 2026-10-16 basket study found the
+//! hindsight-selected ones underperformed under followable rules.
 //!
 //! # From two sleeves to one account
 //!
@@ -15,10 +17,9 @@
 //! directly: **BTC 50%, ETH 25%, SOL 15%, cash 10%** at the bull floor, with
 //! the SAME regime rule (`regime.rs`) now sizing all three coins instead of
 //! two of them against a frozen BTC pile. A coin's EFFECTIVE target is its
-//! base weight scaled by `regime::exposure` for the regime it is in: all of
-//! it in a bull, half (`regime::CORE`) in a bear. Cash is whatever is left
-//! once the three coins' effective targets are subtracted — 10% when every
-//! coin is bull, up to 55% when all three are bear.
+//! base weight in a bull and its own bear weight (`BEAR_*`) in a bear. Until
+//! v5 the bear weight was always half the base. Cash is whatever is left
+//! once the three coins' effective targets are subtracted.
 //!
 //! `src/crypto/opt/portfolio.py` (Python, tag `python-research-final`) simulated
 //! this account against a 5/25-rebalanced version of the same targets and a
@@ -78,6 +79,12 @@ pub const BASE_BTC: f64 = 0.44;
 pub const BASE_ETH: f64 = 0.22;
 /// SOL's share of the account total at the bull floor.
 pub const BASE_SOL: f64 = 0.12;
+/// BTC's share of the account total in a bear: the core that is never sold.
+pub const BEAR_BTC: f64 = 0.28;
+/// ETH's share of the account total in a bear.
+pub const BEAR_ETH: f64 = 0.05;
+/// SOL's share of the account total in a bear.
+pub const BEAR_SOL: f64 = 0.06;
 /// LINK's target is zero; keep the pair to sell existing holdings down to dust.
 pub const BASE_LINK: f64 = 0.0;
 /// XRP's target is zero; keep the pair to sell existing holdings down to dust.
@@ -221,6 +228,17 @@ impl Wallet {
             _ => 0.0,
         }
     }
+
+    /// This pair's share of the account total in a bear; 0.0 for the
+    /// satellites and anything this policy does not target.
+    pub fn bear_weight(pair: &str) -> f64 {
+        match pair {
+            "XBTUSD" => BEAR_BTC,
+            "ETHUSD" => BEAR_ETH,
+            "SOLUSD" => BEAR_SOL,
+            _ => 0.0,
+        }
+    }
 }
 
 /// Last-trade price for each traded pair, used to VALUE the account.
@@ -331,10 +349,13 @@ pub fn total_usd(w: &Wallet, m: Marks) -> f64 {
 }
 
 /// A pair's effective target weight of the account total today: its base
-/// weight scaled by the regime it is in — all of it in a bull, the
-/// `regime::CORE` half in a bear.
+/// weight in a bull, its bear weight in a bear.
 pub fn effective_weight(pair: &str, bull: bool) -> f64 {
-    Wallet::base_weight(pair) * crate::regime::exposure(bull)
+    if bull {
+        Wallet::base_weight(pair)
+    } else {
+        Wallet::bear_weight(pair)
+    }
 }
 
 /// Cash's target weight, given every pair's current regime. `None` if any
@@ -566,6 +587,9 @@ mod tests {
             bears.insert(p.to_string(), false);
         }
         assert!((cash_weight(&bears).unwrap() - 0.61).abs() < 1e-9);
+        for (pair, want) in [("XBTUSD", 0.28), ("ETHUSD", 0.05), ("SOLUSD", 0.06)] {
+            assert_eq!(effective_weight(pair, false), want, "{pair}");
+        }
     }
 
     #[test]
@@ -626,7 +650,7 @@ mod tests {
         // ETH sitting exactly at its bear-core target already: a bear read
         // must not try to sell it any further.
         let total = 1_000.0;
-        let core_usd = total * BASE_ETH * crate::regime::CORE;
+        let core_usd = total * BEAR_ETH;
         let w = Wallet {
             usd: total - core_usd,
             eth: core_usd / marks().eth,

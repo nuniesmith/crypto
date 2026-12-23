@@ -2,8 +2,8 @@
 
 A long-term Kraken spot bot in Rust (`src/bot`), and its deployment on
 **princess**, the $5/mo Linode (1 GB RAM, 1 vCPU) that also runs the
-`7gram.xyz` nginx edge from its own repo. Policy v4: BTC 44 / ETH 22 / SOL 12 /
-cash 22 of the account's total value, each coin halved in a bear regime (daily
+`7gram.xyz` nginx edge from its own repo. Policy v5: BTC 44 / ETH 22 / SOL 12 /
+cash 22 of the account's total value, cut to BTC 28 / ETH 5 / SOL 6 in each coin's bear regime (daily
 close more than 5% below its 200-day average) and restored in a bull. It trades
 rarely: on a regime flip, to invest a deposit, or on an explicit rebalance.
 There is no web UI. The container's text log is the interface.
@@ -80,6 +80,7 @@ scripts/generate-secrets.sh  on princess, once, as root: deploy user, SSH key, s
 - **Policy versions.** A state below the current `policy_version` is moved onto the current policy on the first live tick:
   - From v0 (a fresh state): adopt the holdings at current marks and set the ledger baseline to now.
   - From v2 or v3: clear `regime_applied`, which re-sizes every coin.
+  - From v4: re-size BTC and ETH only, and only those in a bear regime.
   - Either way it trades: the "Real money" rule applies.
 - **Stopping.** The loop stops on SIGTERM between cycles (`StopSignal` in `main.rs`), so `docker stop` and every redeploy let the current cycle finish and save its state. `stop_grace_period` is 2 minutes.
 - **Unused code.** The web UI (`crypto-bot webui`) and the FKS status server (`BOT_STATUS_PORT`) are still in the binary, but nothing on princess runs them.
